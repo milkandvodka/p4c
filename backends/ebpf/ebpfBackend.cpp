@@ -24,8 +24,8 @@ void emitFilterModel(const EbpfOptions &options, Target *target, const IR::Tople
     CodeBuilder h(target);
 
     EBPFTypeFactory::createFactory(typeMap, false);
-    auto ebpfprog =
-        std::make_unique<EBPFProgram>(options, toplevel->getProgram(), refMap, typeMap, toplevel);
+    auto ebpfprog = std::make_unique<EBPFProgram>(options, toplevel->getProgram(), refMap, typeMap,
+                                                  toplevel, target);
     if (!ebpfprog->build()) return;
 
     if (options.outputFile.empty()) return;
