@@ -54,9 +54,10 @@ Apache License, version 2.0.
 ## Dependencies
 
 In addition to the [P4C dependencies](../../README.md#dependencies), the
-uBPF tests require libpcap-dev. The test runtime uses the pcap helpers of
-the eBPF backend (`backends/ebpf/runtime/pcap_util.h`) and links with
-`-lpcap`. On Ubuntu, it can be installed with:
+uBPF tests require libpcap-dev and the `ptf` and `ply` Python packages, which
+`uv sync` installs. The test runtime uses the pcap helpers of the eBPF backend
+(`backends/ebpf/runtime/pcap_util.h`) and links with `-lpcap`. On Ubuntu,
+libpcap-dev can be installed with:
 ```
 sudo apt-get install libpcap-dev
 ```

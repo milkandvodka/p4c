@@ -239,8 +239,12 @@ following packages are required to run the eBPF tests:
 
 - tcpdump, which the kernel tests use to capture packets.
 
-The CI also installs net-tools. The Python packages are installed by
-`uv sync`, as described in the top-level README.
+The `ebpf-bcc` and `ebpf-errors` tests need only the Python packages, and the
+`ebpf` tests also need libpcap-dev. CMake skips tests whose dependencies are
+missing.
+
+The CI also installs net-tools. The Python packages, `ptf` and `ply`, are
+installed by `uv sync`, as described in the top-level README.
 
 On Ubuntu, the packages can be installed with:
 ```
