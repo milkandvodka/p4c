@@ -17,6 +17,9 @@ class ControlBodyTranslatorPSA;
 class EBPFRegisterPSA : public EBPFTableBase {
  protected:
     size_t size;
+    /// Set by @lru: the Register is a BPF_MAP_TYPE_LRU_HASH. When it is full, the kernel may drop
+    /// entries, approximately the least recently used ones.
+    bool lru = false;
     /// Initial value for Register cells.
     /// It can be nullptr if an initial value is not provided or not IR::Constant.
     const IR::Constant *initialValue = nullptr;

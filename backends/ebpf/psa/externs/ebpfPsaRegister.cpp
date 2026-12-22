@@ -61,6 +61,7 @@ EBPFRegisterPSA::EBPFRegisterPSA(const EBPFProgram *program, cstring instanceNam
         return;
     }
     size = declaredSize->asUnsigned();
+    lru = di->getAnnotation("lru"_cs) != nullptr;
 
     if (di->arguments->size() == 2) {
         if (auto initVal = di->arguments->at(1)->expression->to<IR::Constant>()) {
@@ -71,6 +72,7 @@ EBPFRegisterPSA::EBPFRegisterPSA(const EBPFProgram *program, cstring instanceNam
 
 bool EBPFRegisterPSA::shouldUseArrayMap() {
     CHECK_NULL(this->keyType);
+    if (lru) return false;
     if (auto wt = this->keyType->to<IHasWidth>()) {
         unsigned keyWidth = wt->widthInBits();
         // For keys <= 32 bit register is based on array map,
@@ -179,8 +181,8 @@ void EBPFRegisterPSA::emitInitializer(CodeBuilder *builder) {
 }
 
 void EBPFRegisterPSA::emitInstance(CodeBuilder *builder) {
-    builder->target->emitTableDecl(builder, instanceName,
-                                   shouldUseArrayMap() ? TableArray : TableHash, this->keyTypeName,
+    auto kind = lru ? TableHashLRU : shouldUseArrayMap() ? TableArray : TableHash;
+    builder->target->emitTableDecl(builder, instanceName, kind, this->keyTypeName,
                                    this->valueTypeName, size);
 }
 
