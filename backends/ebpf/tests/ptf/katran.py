@@ -196,14 +196,25 @@ class OtherTrafficGoesToKernel(KatranTest):
         if self.is_xdp_test() and self.xdp2tc_mode() != "cpumap":
             self.skipTest("the headers are too large for this xdp2tc mode")
         super().setUp()
+        self.configure_eth0("add")
+
+    def tearDown(self):
+        # The other tests use the same interface.
+        self.configure_eth0("del")
+        super().tearDown()
+
+    def configure_eth0(self, op):
         for cmd in (
-            "ip link set dev eth0 address {}".format(ETH.dst),
-            "ip addr add {}/32 dev eth0".format(VIP4),
-            "ip addr add 10.200.1.2/32 dev eth0",
-            "ip route add 192.168.9.0/24 dev eth0",
-            "ip neigh add 192.168.9.9 lladdr {} dev eth0".format(ETH.src),
+            "ip neigh {} 192.168.9.9 lladdr {} dev eth0".format(op, ETH.src),
+            "ip route {} 192.168.9.0/24 dev eth0".format(op),
+            "ip addr {} {}/32 dev eth0".format(op, VIP4),
+            "ip addr {} 10.200.1.2/32 dev eth0".format(op),
         ):
             self.exec_ns_cmd(cmd, "Cannot configure eth0")
+
+    def send(self, pkt):
+        pkt[Ether].dst = "00:00:00:00:00:01"  # MAC of eth0
+        return super().send(pkt)
 
     def runTest(self):
         # The address of the VIP with another port or protocol, and an address that is not a VIP
