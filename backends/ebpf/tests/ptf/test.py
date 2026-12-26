@@ -228,6 +228,28 @@ class MulticastPSATest(P4EbpfTest):
         super(MulticastPSATest, self).tearDown()
 
 
+@xdp2tc_cpumap_only
+class XDP2TCLargeHeadersPSATest(P4EbpfTest):
+    """The headers do not fit on the BPF stack. Multicast packets reach TC through the XDP2TC metadata."""
+
+    p4_file_path = PSA_PROGRAMS / "xdp2tc-large-headers.p4"
+
+    def runTest(self):
+        self.multicast_group_create(group=8)
+        self.multicast_group_add_member(group=8, egress_port=DP_PORTS[1])
+        self.multicast_group_add_member(group=8, egress_port=DP_PORTS[2])
+
+        pkt = testutils.simple_eth_packet(eth_dst="00:00:00:00:00:08")
+        testutils.send_packet(self, PORT0, pkt)
+        testutils.verify_packet(self, pkt, PORT1)
+        testutils.verify_packet(self, pkt, PORT2)
+        testutils.verify_no_other_packets(self)
+
+    def tearDown(self):
+        self.multicast_group_delete(8)
+        super().tearDown()
+
+
 class SimpleLpmP4PSATest(P4EbpfTest):
     p4_file_path = PSA_PROGRAMS / "psa-lpm.p4"
 
@@ -322,6 +344,32 @@ class ConstEntryAndActionPSATest(P4EbpfTest):
         pkt[IP].dst = 0x11223355
         testutils.send_packet(self, PORT0, pkt)
         testutils.verify_packet(self, pkt, PORT0)
+
+
+class NamedArgumentsPSATest(P4EbpfTest):
+    """
+    Named arguments in reverse order bind like the positional form.
+    dst comes from the named table, src from the positional one.
+    """
+
+    p4_file_path = PSA_PROGRAMS / "issue6196.p4"
+
+    def runTest(self):
+        pkt = testutils.simple_ip_packet()
+        exp_pkt = pkt.copy()
+        exp_pkt[Ether].dst = "00:00:00:00:00:07"
+        exp_pkt[Ether].src = "00:00:00:00:00:07"
+
+        # via const entries
+        testutils.send_packet(self, PORT0, pkt)
+        testutils.verify_packet(self, exp_pkt, PORT1)
+
+        # via default actions
+        testutils.send_packet(self, PORT2, pkt)
+        testutils.verify_packet(self, exp_pkt, PORT1)
+
+        self.register_verify(name="ingress_reg", index=["0x1"], expected_value=["0x5"])
+        self.register_verify(name="ingress_reg", index=["0x2"], expected_value=["0x6"])
 
 
 class BridgedMetadataPSATest(P4EbpfTest):
