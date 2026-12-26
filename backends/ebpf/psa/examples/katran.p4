@@ -8,7 +8,7 @@
  * This P4 program is a port of the forwarding path of Katran, an L4 load balancer written in C for
  * XDP (https://github.com/facebookincubator/katran). It includes the following functionality:
  * - lookup of the virtual IP address (VIP) by address, port and protocol
- * - selection of a server of the VIP by the flow of the packet
+ * - selection of a server of the VIP by the flow of the packet, with consistent hashing
  * - IPv4-in-IPv4 and IPv6-in-IPv6 encapsulation
  * - forwarding of packets that are already encapsulated
  * - passing of all other packets to the kernel
@@ -18,7 +18,15 @@
 #include <psa.p4>
 
 #define DEFAULT_TTL 64
+
+#ifndef MAX_VIPS
 #define MAX_VIPS 512
+#endif
+#define MAX_REALS 4096
+// The number of positions in the hash ring of a VIP. It must be a prime number for Maglev hashing.
+#ifndef RING_SIZE
+#define RING_SIZE 65537
+#endif
 
 header ethernet_t {
     bit<48> dst_addr;
@@ -300,8 +308,13 @@ control table_forward_encap(inout headers_t hdr,
                           in psa_ingress_input_metadata_t standard_metadata,
                           inout psa_ingress_output_metadata_t ostd) {
 
-    ActionSelector(PSA_HashAlgorithm_t.CRC32, 128, 10) as1;
-    ActionSelector(PSA_HashAlgorithm_t.CRC32, 128, 10) as2;
+    // The hash rings of all VIPs, one after the other. Each position holds the number of a server, or
+    // 0 for none. The control plane fills a ring so that few positions change if a server is added or
+    // removed.
+    Register<bit<32>, bit<32>>(MAX_VIPS * RING_SIZE) ch_rings;
+    Hash<bit<32>>(PSA_HashAlgorithm_t.CRC32) flow_hash_v4;
+    Hash<bit<32>>(PSA_HashAlgorithm_t.CRC32) flow_hash_v6;
+    bit<32> real = 0;
 
     // Like XDP_TX: the packet leaves on the port on which it arrived.
     action send_back() {
@@ -339,50 +352,43 @@ control table_forward_encap(inout headers_t hdr,
         send_back();
     }
 
-    table table_fwd_encap_v4 {
+    table reals_v4 {
         key = {
-           local_metadata.vip_num:      exact;
-           // The flow. The TOS must not be part of it, or a flow can change its server.
-           hdr.v_ipv4.dst_addr:         selector;
-           hdr.v_ipv4.src_addr:         selector;
-           hdr.v_ipv4.protocol:         selector;
-           local_metadata.l4_src_port:  selector;
-           local_metadata.l4_dst_port:  selector;
+            real: exact;
         }
         actions = {
             forwarding_encap_v4;
             NoAction;
         }
-        psa_implementation = as1;
-        size = MAX_VIPS;
-
+        size = MAX_REALS;
     }
 
-    table table_fwd_encap_v6 {
+    table reals_v6 {
         key = {
-           local_metadata.vip_num:      exact;
-           // The flow. The TOS must not be part of it, or a flow can change its server.
-           hdr.v_ipv6.dst_addr:         selector;
-           hdr.v_ipv6.src_addr:         selector;
-           hdr.v_ipv6.next_header:      selector;
-           local_metadata.l4_src_port:  selector;
-           local_metadata.l4_dst_port:  selector;
+            real: exact;
         }
         actions = {
             forwarding_encap_v6;
             NoAction;
         }
-        psa_implementation = as2;
-        size = MAX_VIPS;
+        size = MAX_REALS;
     }
 
     apply {
+        bit<32> ring_start = local_metadata.vip_num * RING_SIZE;
+        // The TOS must not be part of the hash, or a flow can change its server.
         if (hdr.v_ipv4.isValid()) {
-            table_fwd_encap_v4.apply();
+            real = ch_rings.read(flow_hash_v4.get_hash(ring_start,
+                { hdr.v_ipv4.src_addr, hdr.v_ipv4.dst_addr, hdr.v_ipv4.protocol,
+                  local_metadata.l4_src_port, local_metadata.l4_dst_port }, (bit<32>) RING_SIZE));
+            reals_v4.apply();
         } else if (hdr.v_ipv6.isValid()) {
-            table_fwd_encap_v6.apply();
+            real = ch_rings.read(flow_hash_v6.get_hash(ring_start,
+                { hdr.v_ipv6.src_addr, hdr.v_ipv6.dst_addr, hdr.v_ipv6.next_header,
+                  local_metadata.l4_src_port, local_metadata.l4_dst_port }, (bit<32>) RING_SIZE));
+            reals_v6.apply();
         }
-     }
+    }
 }
 
 control deparser(packet_out packet,

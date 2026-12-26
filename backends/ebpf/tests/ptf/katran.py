@@ -6,8 +6,13 @@
 """Packet tests for the P4 port of Katran.
 
 The expected packets follow katran/lib/bpf: create_v4_hdr, create_v6_hdr, encap_v4, encap_v6,
-get_packet_hash and lookup_vip.
+get_packet_hash and lookup_vip. The hash rings are the ones of Maglev hashing, as in Katran.
 """
+
+import random
+import subprocess
+import sys
+import tempfile
 
 from common import *
 from scapy.layers.inet import ICMP, IP, TCP, UDP
@@ -24,9 +29,31 @@ ANY_PORT = "0^0"
 ETH = Ether(dst="02:00:00:00:00:01", src="02:00:00:00:00:02")
 
 
+def maglev_ring(servers, size):
+    """Return the number of a server for each position of the hash ring, as in Maglev hashing."""
+    # Each server asks for the positions in its own order, so it keeps most of them if the other
+    # servers change. Katran derives the order from the address of the server, this uses its number.
+    orders = {}
+    for number in servers:
+        rng = random.Random(number)
+        orders[number] = (rng.randrange(size), rng.randrange(1, size))
+    ring, filled = [0] * size, 0
+    while filled < size:
+        for number in servers[: size - filled]:
+            position, skip = orders[number]
+            while ring[position]:
+                position = (position + skip) % size
+            ring[position] = number
+            orders[number] = (position, skip)
+            filled += 1
+    return ring
+
+
 class KatranTest(P4EbpfTest):
     p4_file_path = "../psa/examples/katran.p4"
-    p4info_reference_file_path = "../psa/examples/katran.p4info.txtpb"
+    # Small rings, because each test fills them.
+    ring_size = 1021
+    p4c_additional_args = "-DRING_SIZE=1021 -DMAX_VIPS=8"
 
     def add_vip(self, version, addr, port, proto, vip_num):
         # The entry with the higher priority wins.
@@ -35,20 +62,37 @@ class KatranTest(P4EbpfTest):
         key = [addr, port, PROTO[proto]]
         self.table_add(VIP_TABLE + version, key=key, action=1, data=[vip_num], priority=priority)
 
-    def add_reals(self, table, selector, reals, src, vip_num=1):
-        gid = self.action_selector_create_empty_group(T + selector)
-        for real in reals:
-            ref = self.action_selector_add_action(T + selector, action=1, data=[real, src])
-            self.action_selector_add_member_to_group(T + selector, gid, ref)
-        self.table_add(T + table, key=[vip_num], references=["group {}".format(gid)])
+    def add_reals(self, version, first_number, reals, src):
+        """Add servers and return their numbers."""
+        numbers = [first_number + i for i in range(len(reals))]
+        for number, real in zip(numbers, reals):
+            self.table_add(T + "reals_" + version, key=[number], action=1, data=[real, src])
+        return numbers
+
+    def fill_ring(self, vip_num, servers):
+        """Write the hash ring of a VIP. nikss-ctl would need one call for each position."""
+        ring = maglev_ring(servers, self.ring_size)
+        path = "{}/maps/{}ch_rings".format(TEST_PIPELINE_MOUNT_PATH, T)
+        with tempfile.NamedTemporaryFile("w") as f:
+            for i, number in enumerate(ring):
+                key, value = (
+                    n.to_bytes(4, sys.byteorder).hex(" ")
+                    for n in (vip_num * self.ring_size + i, number)
+                )
+                f.write("map update pinned {} key hex {} value hex {}\n".format(path, key, value))
+            f.flush()
+            r = subprocess.run(["bpftool", "batch", "file", f.name], capture_output=True, text=True)
+        # bpftool 7.3 can report this after it ran all commands, because it checks a stale errno.
+        if r.returncode != 0 and "reading batch file failed" not in r.stderr:
+            self.fail("bpftool failed: " + r.stderr)
 
     def setUp(self):
         super().setUp()
         for proto in (TCP, UDP):
             self.add_vip("v4", VIP4, 443, proto, vip_num=1)
-            self.add_vip("v6", VIP6, 443, proto, vip_num=1)
-        self.add_reals("table_fwd_encap_v4", "as1", REALS4, SRC4)
-        self.add_reals("table_fwd_encap_v6", "as2", REALS6, SRC6)
+            self.add_vip("v6", VIP6, 443, proto, vip_num=2)
+        self.fill_ring(1, self.add_reals("v4", 1, REALS4, SRC4))
+        self.fill_ring(2, self.add_reals("v6", 11, REALS6, SRC6))
 
     def send(self, pkt):
         """Send to the VIP and return what comes back on the same port, or None."""
@@ -154,14 +198,46 @@ class ForwardEncapsulated(KatranTest):
             testutils.verify_no_other_packets(self)
 
 
+class ConsistentHashing(KatranTest):
+    """If a server is removed, only its flows move to another server, with few exceptions."""
+
+    # The sizes of Katran, for which there is also a P4Info reference.
+    ring_size = 65537
+    p4c_additional_args = ""
+    p4info_reference_file_path = "../psa/examples/katran.p4info.txtpb"
+
+    def runTest(self):
+        for version, vip_num, l3, make, addr in (
+            ("v4", 1, IP, v4, "10.0.1.{}"),
+            ("v6", 2, IPv6, v6, "fc00::1:{}"),
+        ):
+            reals = [addr.format(i) for i in range(1, 6)]
+            servers = self.add_reals(version, 100 * vip_num, reals, SRC4 if l3 is IP else SRC6)
+            self.fill_ring(vip_num, servers)
+            flows = [make(sport=3000 + i) for i in range(200)]
+            before = [self.balanced(pkt)[l3].dst for pkt in flows]
+            self.assertEqual(set(before), set(reals))
+
+            removed = reals[2]
+            self.fill_ring(vip_num, servers[:2] + servers[3:])
+            after = [self.balanced(pkt)[l3].dst for pkt in flows]
+            self.assertNotIn(removed, after)
+            others = [(b, a) for b, a in zip(before, after) if b != removed]
+            moved = sum(b != a for b, a in others)
+            logger.info(
+                "%s: moved %d of %d flows of the other servers", version, moved, len(others)
+            )
+            self.assertLess(moved, len(others) * 0.1)
+
+
 class VipSelectsServers(KatranTest):
     """Each VIP has its own servers. A VIP is an address, a port and a protocol."""
 
     def runTest(self):
-        self.add_vip("v4", VIP4, 80, TCP, vip_num=2)
-        self.add_vip("v6", VIP6, 80, TCP, vip_num=2)
-        self.add_reals("table_fwd_encap_v4", "as1", ["10.0.0.3"], SRC4, vip_num=2)
-        self.add_reals("table_fwd_encap_v6", "as2", ["fc00::3"], SRC6, vip_num=2)
+        self.add_vip("v4", VIP4, 80, TCP, vip_num=3)
+        self.add_vip("v6", VIP6, 80, TCP, vip_num=4)
+        self.fill_ring(3, self.add_reals("v4", 3, ["10.0.0.3"], SRC4))
+        self.fill_ring(4, self.add_reals("v6", 13, ["fc00::3"], SRC6))
         for sport in range(5000, 5008):
             self.assertEqual(self.balanced(v4(sport=sport, dport=80))[IP].dst, "10.0.0.3")
             self.assertEqual(self.balanced(v6(sport=sport, dport=80))[IPv6].dst, "fc00::3")
@@ -173,8 +249,8 @@ class AnyPortVip(KatranTest):
     """A VIP can accept all ports. A VIP with the exact port goes first, as in lookup_vip."""
 
     def runTest(self):
-        self.add_vip("v4", VIP4, ANY_PORT, TCP, vip_num=2)
-        self.add_reals("table_fwd_encap_v4", "as1", ["10.0.0.3"], SRC4, vip_num=2)
+        self.add_vip("v4", VIP4, ANY_PORT, TCP, vip_num=3)
+        self.fill_ring(3, self.add_reals("v4", 3, ["10.0.0.3"], SRC4))
         for dport in (1, 80, 65535):
             self.assertEqual(self.balanced(v4(dport=dport))[IP].dst, "10.0.0.3")
         self.assertIn(self.balanced(v4(dport=443))[IP].dst, REALS4)
@@ -184,7 +260,7 @@ class VipWithoutServers(KatranTest):
     """A VIP that has no servers drops its packets, as in Katran."""
 
     def runTest(self):
-        self.add_vip("v4", VIP4, 80, TCP, vip_num=2)
+        self.add_vip("v4", VIP4, 80, TCP, vip_num=3)
         self.assertIsNone(self.send(v4(dport=80)))
         testutils.verify_no_other_packets(self)
 

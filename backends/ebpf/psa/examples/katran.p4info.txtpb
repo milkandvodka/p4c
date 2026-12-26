@@ -126,13 +126,13 @@ tables {
 }
 tables {
   preamble {
-    id: 44692825
-    name: "ingress.table_forward_encap.table_fwd_encap_v4"
-    alias: "table_fwd_encap_v4"
+    id: 44388363
+    name: "ingress.table_forward_encap.reals_v4"
+    alias: "reals_v4"
   }
   match_fields {
     id: 1
-    name: "local_metadata.vip_num"
+    name: "real"
     bitwidth: 32
     match_type: EXACT
   }
@@ -145,18 +145,17 @@ tables {
   initial_default_action {
     action_id: 21257015
   }
-  implementation_id: 294688070
-  size: 512
+  size: 4096
 }
 tables {
   preamble {
-    id: 34900048
-    name: "ingress.table_forward_encap.table_fwd_encap_v6"
-    alias: "table_fwd_encap_v6"
+    id: 41153965
+    name: "ingress.table_forward_encap.reals_v6"
+    alias: "reals_v6"
   }
   match_fields {
     id: 1
-    name: "local_metadata.vip_num"
+    name: "real"
     bitwidth: 32
     match_type: EXACT
   }
@@ -169,8 +168,7 @@ tables {
   initial_default_action {
     action_id: 21257015
   }
-  implementation_id: 299823587
-  size: 512
+  size: 4096
 }
 actions {
   preamble {
@@ -248,25 +246,20 @@ actions {
     bitwidth: 32
   }
 }
-action_profiles {
+registers {
   preamble {
-    id: 294688070
-    name: "ingress.table_forward_encap.as1"
-    alias: "as1"
+    id: 378745507
+    name: "ingress.table_forward_encap.ch_rings"
+    alias: "ch_rings"
   }
-  table_ids: 44692825
-  with_selector: true
-  size: 128
-}
-action_profiles {
-  preamble {
-    id: 299823587
-    name: "ingress.table_forward_encap.as2"
-    alias: "as2"
+  type_spec {
+    bitstring {
+      bit {
+        bitwidth: 32
+      }
+    }
   }
-  table_ids: 34900048
-  with_selector: true
-  size: 128
+  size: 33554944
 }
 type_info {
   new_types {
