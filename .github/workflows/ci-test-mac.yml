@@ -6,7 +6,7 @@ name: "test-p4c-mac"
 
 on:
   push:
-    branches: [main]
+    branches: [main, "ci/register-struct-constant"]
   pull_request:
     branches: [main]
   merge_group:
