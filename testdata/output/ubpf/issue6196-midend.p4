@@ -14,18 +14,24 @@ struct Headers_t {
 struct metadata {
 }
 
-parser prs(packet_in p, out Headers_t headers, inout metadata meta, inout standard_metadata std_meta) {
+parser prs(packet_in p, out Headers_t value, inout metadata meta, inout standard_metadata std_meta) {
     state start {
-        p.extract<hdr_t>(headers.h);
+        p.extract<hdr_t>(value.h);
         transition accept;
     }
 }
 
 control pipe(inout Headers_t headers, inout metadata meta, inout standard_metadata std_meta) {
+    bool hasExited;
     @name("pipe.tmp") bit<16> tmp;
     @name("pipe.tmp_0") bit<16> tmp_0;
     @name("pipe.sub") action sub(@name("x") bit<32> x, @name("y") bit<32> y) {
         headers.h.a = x - y;
+        tmp = csum_replace2(new = 16w2, old = (bit<16>)y, csum = 16w0x1234);
+        headers.h.b = (bit<32>)tmp;
+        if ((bit<32>)tmp == headers.h.c) {
+            hasExited = true;
+        }
     }
     @name("pipe.tbl") table tbl_0 {
         actions = {
@@ -33,36 +39,49 @@ control pipe(inout Headers_t headers, inout metadata meta, inout standard_metada
         }
         default_action = sub(y = 32w1, x = 32w8);
     }
-    @hidden action issue6196l43() {
-        tmp = csum_replace2(new = 16w2, old = 16w1, csum = 16w0x1234);
-        headers.h.b = (bit<32>)tmp;
+    @hidden action issue6196l46() {
+        hasExited = false;
         tmp_0 = csum_replace2(16w0x1234, 16w1, 16w2);
         headers.h.c = (bit<32>)tmp_0;
     }
-    @hidden table tbl_issue6196l43 {
+    @hidden action issue6196l48() {
+        mark_to_drop();
+    }
+    @hidden table tbl_issue6196l46 {
         actions = {
-            issue6196l43();
+            issue6196l46();
         }
-        const default_action = issue6196l43();
+        const default_action = issue6196l46();
+    }
+    @hidden table tbl_issue6196l48 {
+        actions = {
+            issue6196l48();
+        }
+        const default_action = issue6196l48();
     }
     apply {
+        tbl_issue6196l46.apply();
         tbl_0.apply();
-        tbl_issue6196l43.apply();
+        if (hasExited) {
+            ;
+        } else {
+            tbl_issue6196l48.apply();
+        }
     }
 }
 
 control dprs(packet_out packet, in Headers_t headers) {
-    @hidden action issue6196l49() {
+    @hidden action issue6196l53() {
         packet.emit<hdr_t>(headers.h);
     }
-    @hidden table tbl_issue6196l49 {
+    @hidden table tbl_issue6196l53 {
         actions = {
-            issue6196l49();
+            issue6196l53();
         }
-        const default_action = issue6196l49();
+        const default_action = issue6196l53();
     }
     apply {
-        tbl_issue6196l49.apply();
+        tbl_issue6196l53.apply();
     }
 }
 

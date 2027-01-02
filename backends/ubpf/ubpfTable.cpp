@@ -5,6 +5,7 @@
 
 #include "ubpfTable.h"
 
+#include "backends/ebpf/ebpfTable.h"
 #include "frontends/p4/coreLibrary.h"
 #include "frontends/p4/enumInstance.h"
 #include "frontends/p4/methodInstance.h"
@@ -17,109 +18,67 @@ namespace P4::UBPF {
 
 namespace {
 
-class UbpfActionTranslationVisitor : public EBPF::CodeGenInspector {
- protected:
-    const UBPFProgram *program;
-    const IR::P4Action *action;
-    cstring valueName;
-
+/// Translates the actions of a table, as ActionTranslationVisitorPSA does for PSA: an action
+/// parameter is read from the table entry, and everything else as in the control body.
+class UbpfActionTranslationVisitor : public EBPF::ActionTranslationVisitor,
+                                     public UBPFControlBodyTranslator {
  public:
     UbpfActionTranslationVisitor(cstring valueName, const UBPFProgram *program)
         : EBPF::CodeGenInspector(program->refMap, program->typeMap),
-          program(program),
-          action(nullptr),
-          valueName(valueName) {
-        CHECK_NULL(program);
-    }
-
-    bool preorder(const IR::Member *expression) override {
-        cstring name = ""_cs;
-        if (expression->expr->is<IR::PathExpression>()) {
-            name = expression->expr->to<IR::PathExpression>()->path->name.name;
-        }
-        auto ei = P4::EnumInstance::resolve(expression, typeMap);
-        if (ei == nullptr) {
-            visit(expression->expr);
-            if (name == program->stdMetadataVar) {
-                builder->append("->");
-            } else {
-                builder->append(".");
-            }
-        }
-        builder->append(expression->member);
-        return false;
-    }
+          EBPF::ActionTranslationVisitor(valueName, program),
+          UBPFControlBodyTranslator(program->control) {}
 
     bool preorder(const IR::PathExpression *expression) override {
-        auto decl = program->refMap->getDeclaration(expression->path, true);
-        if (decl->is<IR::Parameter>()) {
-            auto param = decl->to<IR::Parameter>();
-            bool isParam = action->parameters->getParameter(param->name) == param;
-            if (isParam) {
-                builder->append(valueName);
-                builder->append("->u.");
-                cstring name = EBPF::EBPFObject::externalName(action);
-                builder->append(name);
-                builder->append(".");
-                builder->append(expression->path->toString());  // original name
-                return false;
+        if (isActionParameter(expression))
+            return EBPF::ActionTranslationVisitor::preorder(expression);
+        return UBPFControlBodyTranslator::preorder(expression);
+    }
+
+    /// CodeGenInspector copies values wider than 64 bits; the control body translator assigns
+    /// them as scalars. A register read opens a block for its lookup, which is closed right after
+    /// the read, so that a lookup miss leaves the target unchanged and the action goes on.
+    bool preorder(const IR::AssignmentStatement *a) override {
+        size_t lookups = registersLookups.size();
+        if (!isRegisterRead(a)) {
+            auto *type = UBPFTypeFactory::instance->create(typeMap->getType(a->left));
+            if (auto *scalar = type->to<UBPFScalarType>()) {
+                if (!UBPFScalarType::generatesScalar(scalar->widthInBits()))
+                    return EBPF::CodeGenInspector::preorder(a);
             }
         }
-
-        visit(expression->path);
+        UBPFControlBodyTranslator::preorder(a);
+        if (registersLookups.size() > lookups) {
+            builder->newline();
+            builder->blockEnd(true);
+            registersLookups.pop_back();
+        }
         return false;
     }
 
-    bool preorder(const IR::MethodCallExpression *expression) override {
-        auto mi = P4::MethodInstance::resolve(expression, refMap, typeMap);
-        auto ef = mi->to<P4::ExternFunction>();
-        if (ef != nullptr) {
-            if (ef->method->name.name == program->model.drop.name) {
-                builder->appendFormat("%v = false", program->control->passVariable);
-                return false;
-            } else if (ef->method->name.name == program->model.pass.name) {
-                builder->appendFormat("%v = true", program->control->passVariable);
-                return false;
-            } else if (ef->method->name.name == program->model.ubpf_time_get_ns.name) {
-                builder->emitIndent();
-                builder->append(program->model.ubpf_time_get_ns.name + "()");
-                return false;
-            }
-        }
-        program->control->codeGen->preorder(expression);
+    static bool isRegisterRead(const IR::AssignmentStatement *a) {
+        auto *method = a->right->to<IR::MethodCallExpression>();
+        auto *member = method ? method->method->to<IR::Member>() : nullptr;
+        return member && member->member.name == UBPFModel::instance.registerModel.read.name;
+    }
+
+    /// CodeGenInspector masks the result to the width of its type; the control body translator
+    /// does not do that yet.
+    bool preorder(const IR::Operation_Binary *b) override {
+        return EBPF::CodeGenInspector::preorder(b);
+    }
+
+    /// The code of an action is one case of a switch on the action, so a return leaves the
+    /// switch and ends the action.
+    bool preorder(const IR::ReturnStatement *) override {
+        builder->append("break;");
         return false;
     }
-
-    void convertActionBody(const IR::Vector<IR::StatOrDecl> *body) {
-        for (auto s : *body) {
-            if (!s->is<IR::Statement>()) {
-                continue;
-            } else if (auto block = s->to<IR::BlockStatement>()) {
-                convertActionBody(&block->components);
-                continue;
-            } else if (s->is<IR::ReturnStatement>()) {
-                break;
-            } else if (s->is<IR::ExitStatement>()) {
-                break;
-            } else if (s->is<IR::EmptyStatement>()) {
-                continue;
-            } else if (s->is<IR::MethodCallStatement>()) {
-                visit(s);
-                builder->newline();
-            } else {
-                visit(s);
-            }
-        }
-    }
-
-    void convertAction() { convertActionBody(&action->body->components); }
 
     bool preorder(const IR::P4Action *act) override {
-        action = act;
-        convertAction();
-        return false;
+        return EBPF::ActionTranslationVisitor::preorder(act);
     }
-};  // UbpfActionTranslationVisitor
+};
+
 }  // namespace
 
 void UBPFTableBase::emitInstance(EBPF::CodeBuilder *builder, EBPF::TableKind tableKind) {
@@ -392,6 +351,7 @@ void UBPFTable::emitAction(EBPF::CodeBuilder *builder, cstring valueName) {
         UbpfActionTranslationVisitor visitor(valueName, program);
         visitor.setBuilder(builder);
         visitor.copySubstitutions(codeGen);
+        visitor.copyPointerVariables(codeGen);
 
         action->apply(visitor);
         builder->newline();

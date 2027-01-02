@@ -20,10 +20,10 @@ struct Headers_t {
 struct metadata {
 }
 
-parser prs(packet_in p, out Headers_t headers, inout metadata meta,
+parser prs(packet_in p, out Headers_t value, inout metadata meta,
            inout standard_metadata std_meta) {
     state start {
-        p.extract(headers.h);
+        p.extract(value.h);
         transition accept;
     }
 }
@@ -31,6 +31,10 @@ parser prs(packet_in p, out Headers_t headers, inout metadata meta,
 control pipe(inout Headers_t headers, inout metadata meta, inout standard_metadata std_meta) {
     action sub(bit<32> x, bit<32> y) {
         headers.h.a = x - y;
+        headers.h.b = (bit<32>)csum_replace2(new = 16w2, old = (bit<16>)y, csum = 16w0x1234);
+        if (headers.h.b == headers.h.c) {
+            exit;
+        }
     }
 
     table tbl {
@@ -39,9 +43,9 @@ control pipe(inout Headers_t headers, inout metadata meta, inout standard_metada
     }
 
     apply {
-        tbl.apply();
-        headers.h.b = (bit<32>)csum_replace2(new = 16w2, old = 16w1, csum = 16w0x1234);
         headers.h.c = (bit<32>)csum_replace2(16w0x1234, 16w1, 16w2);
+        tbl.apply();
+        mark_to_drop();
     }
 }
 

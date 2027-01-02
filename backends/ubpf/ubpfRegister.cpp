@@ -50,13 +50,13 @@ void UBPFRegister::emitInstance(EBPF::CodeBuilder *builder) {
     UBPFTableBase::emitInstance(builder, EBPF::TableHash);
 }
 
-void UBPFRegister::emitMethodInvocation(EBPF::CodeBuilder *builder,
-                                        const P4::ExternMethod *method) {
+void UBPFRegister::emitMethodInvocation(EBPF::CodeBuilder *builder, const P4::ExternMethod *method,
+                                        EBPF::CodeGenInspector *visitor) {
     if (method->method->name.name == program->model.registerModel.read.name) {
         emitRegisterRead(builder, method->expr);
         return;
     } else if (method->method->name.name == program->model.registerModel.write.name) {
-        emitRegisterWrite(builder, method->expr);
+        emitRegisterWrite(builder, method->expr, visitor);
         return;
     }
     error(ErrorType::ERR_UNEXPECTED, "%1%: Unexpected method for %2%", method->expr,
@@ -64,35 +64,28 @@ void UBPFRegister::emitMethodInvocation(EBPF::CodeBuilder *builder,
 }
 
 void UBPFRegister::emitRegisterWrite(EBPF::CodeBuilder *builder,
-                                     const IR::MethodCallExpression *expression) {
+                                     const IR::MethodCallExpression *expression,
+                                     EBPF::CodeGenInspector *visitor) {
     BUG_CHECK(expression->arguments->size() == 2, "Expected just 2 argument for %1%", expression);
 
     auto arg_value = expression->arguments->at(1);
     auto target = reinterpret_cast<const UbpfTarget *>(builder->target);
 
-    cstring valueVariableName = emitValueInstanceIfNeeded(builder, arg_value);
-    if (valueVariableName == nullptr) {
-        valueVariableName = arg_value->expression->toString();
-    }
+    cstring valueVariableName = emitValueInstance(builder, arg_value, visitor);
     target->emitTableUpdate(builder, dataMapName, last_key_name, "&" + valueVariableName);
 }
 
-cstring UBPFRegister::emitValueInstanceIfNeeded(EBPF::CodeBuilder *builder,
-                                                const IR::Argument *arg_value) {
-    cstring valueVariableName = nullptr;
-
-    if (arg_value->expression->is<IR::Constant>() ||
-        arg_value->expression->is<IR::Operation_Binary>() ||
-        arg_value->expression->is<IR::Member>()) {
-        auto scalarInstance = UBPFTypeFactory::instance->create(valueType);
-        valueVariableName = program->refMap->newName("value_local_var");
-        scalarInstance->declare(builder, valueVariableName, false);
-        builder->append(" = ");
-        codeGen->visit(arg_value->expression);
-        builder->endOfStatement(true);
-        builder->emitIndent();
-    }
-
+// The value is copied into a local, so that the translator names it: a path can be an action
+// parameter or a parameter bound to another C name.
+cstring UBPFRegister::emitValueInstance(EBPF::CodeBuilder *builder, const IR::Argument *arg_value,
+                                        EBPF::CodeGenInspector *visitor) {
+    auto scalarInstance = UBPFTypeFactory::instance->create(valueType);
+    cstring valueVariableName = program->refMap->newName("value_local_var");
+    scalarInstance->declare(builder, valueVariableName, false);
+    builder->append(" = ");
+    visitor->visit(arg_value->expression);
+    builder->endOfStatement(true);
+    builder->emitIndent();
     return valueVariableName;
 }
 
@@ -105,7 +98,8 @@ void UBPFRegister::emitRegisterRead(EBPF::CodeBuilder *builder,
 }
 
 void UBPFRegister::emitKeyInstance(EBPF::CodeBuilder *builder,
-                                   const IR::MethodCallExpression *expression) {
+                                   const IR::MethodCallExpression *expression,
+                                   EBPF::CodeGenInspector *visitor) {
     auto arg_key = expression->arguments->at(0);
 
     cstring keyName = ""_cs;
@@ -123,11 +117,19 @@ void UBPFRegister::emitKeyInstance(EBPF::CodeBuilder *builder,
         keyName = program->refMap->newName("key_local_var");
         scalarInstance->declare(builder, keyName, false);
         builder->append(" = ");
-        codeGen->visit(arg_key->expression);
+        visitor->visit(arg_key->expression);
         builder->endOfStatement(true);
         builder->emitIndent();
     } else if (type->is<IR::Type_StructLike>()) {
-        keyName = arg_key->expression->to<IR::PathExpression>()->path->name.name;
+        // Copied into a local too, so that the translator names the struct: it can be a
+        // parameter bound to another C name.
+        auto keyInstance = UBPFTypeFactory::instance->create(type);
+        keyName = program->refMap->newName("key_local_var");
+        keyInstance->declare(builder, keyName, false);
+        builder->append(" = ");
+        visitor->visit(arg_key->expression);
+        builder->endOfStatement(true);
+        builder->emitIndent();
     }
 
     last_key_name = keyName;

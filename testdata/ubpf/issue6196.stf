@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # a = x - y from the default action
-# b and c = csum_replace2(0x1234, 1, 2) with named and positional arguments
+# b = csum_replace2(0x1234, 1, 2) with named arguments in the action, one of them an action parameter,
+# c = the same with positional arguments in the control; the action exits when they are equal,
+# before the control's mark_to_drop()
 packet 0 00000000 00000000 00000000
 expect 0 00000007 00001233 00001233
