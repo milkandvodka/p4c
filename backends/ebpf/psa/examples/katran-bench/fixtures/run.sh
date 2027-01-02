@@ -7,13 +7,15 @@
 # program and the P4 port in ../../katran.p4 with BPF_PROG_TEST_RUN: first the output check, then the timing.
 #
 #   ./run.sh --build <katran> <folly> <build dir>                          no root: builds and checks everything
-#   sudo env PATH="$PATH" [PIPELINE_ID=93] [CALLS=1000000] [ORDER=0] ./run.sh --run <build dir>
+#   sudo unshare --mount --propagation private env PATH="$PATH" [PIPELINE_ID=93] [CALLS=1000000] [ORDER=0] ./run.sh --run <build dir>
 #
 # --build makes <build dir> (it must not exist): the two BPF objects, the exporter and its data, the replay
 # program, and SHA256SUMS of them. --run builds nothing: it copies those files into a private directory, checks
 # them against SHA256SUMS, loads the P4 port as nikss pipeline 93 (or PIPELINE_ID), and runs the check and the
 # timing (CALLS per fixture for method A, ORDER to alternate the programs' order). It ends with SESSION_OK only
-# if everything passed and it cleaned up: the pipeline unloaded, bpffs unmounted if it mounted it, its directory gone.
+# if everything passed and it cleaned up: the pipeline unloaded and its directory gone. It runs only in a private
+# mount namespace (unshare, above) and mounts a fresh bpffs there, which no other process sees and which goes
+# away with the namespace.
 # <katran>: a Katran checkout (f6efb2b3456661bb49220855fddce0336362f89b for README.md); <folly>: folly at the
 # revision that Katran pins (tool/deps/github_hashes/facebook/folly-rev.txt); both are only read.
 # Needs what ../run.sh needs, and g++ with C++20 and bpftool to build.
@@ -100,47 +102,36 @@ SRC=$(realpath "$2"); ID=${PIPELINE_ID:-93}; CALLS=${CALLS:-1000000}; ORDER=${OR
 case "$ID" in ''|0*|*[!0-9]*|??????????*) echo "PIPELINE_ID must be a number from 1 to 999999999, without leading zeros" >&2; exit 2;; esac
 case "$CALLS" in ''|0*|*[!0-9]*|??????????*) echo "CALLS must be a positive number" >&2; exit 2;; esac
 case "$ORDER" in ''|*[!0-9]*|?????*) echo "ORDER must be a number" >&2; exit 2;; esac
-P=""; MOUNTED=0; MOUNT_ID=""; OURS=0; DONE=0; BPFFS=/sys/fs/bpf
-# The mount on top at $BPFFS: "<mount ID> <file system type>", or nothing (/proc/self/mountinfo lists stacked mounts
-# in the order they were made).
-topmount() {
-    awk -v m="$BPFFS" '$5 == m { id = $1; t = ""; for (i = 7; i <= NF; i++) if ($i == "-") { t = $(i + 1); break } }
-                       END { if (id != "") print id, t }' /proc/self/mountinfo
+P=""; OURS=0; DONE=0; BPFFS=/sys/fs/bpf
+# --run needs its own mount namespace in which no mount is shared with, or a slave of, another one (unshare --mount
+# --propagation private): the fresh bpffs it mounts there is then seen by no other process, cannot be covered by one,
+# and goes away with the namespace, so cleanup never unmounts anything.
+private_ns() {
+    local self host mi
+    self=$(readlink /proc/self/ns/mnt) && host=$(readlink /proc/1/ns/mnt) && [ -n "$self" ] ||
+        { echo "cannot read the mount namespaces" >&2; return 1; }
+    [ "$self" != "$host" ] ||
+        { echo "--run needs its own mount namespace: sudo unshare --mount --propagation private env ... ./run.sh --run" >&2; return 1; }
+    mi=$(cat /proc/self/mountinfo) || { echo "cannot read /proc/self/mountinfo" >&2; return 1; }
+    case "$mi" in *" shared:"*|*" master:"*)
+        echo "--run needs a private mount namespace (unshare --propagation private): some mounts propagate" >&2; return 1;; esac
 }
-# bpffs on $BPFFS if nothing is there, remembering this run's mount by its ID.
+# A fresh, empty bpffs on $BPFFS, in this namespace only.
 mount_bpffs() {
-    local fs top
+    local fs left
+    mount -t bpf bpffs "$BPFFS" || { echo "cannot mount bpffs on $BPFFS" >&2; return 1; }
     fs=$(stat -f -c %T "$BPFFS") || { echo "cannot stat $BPFFS" >&2; return 1; }
-    if [ "$fs" = sysfs ]; then
-        MOUNTED=1   # before mounting, so that a signal cannot lose it: cleanup then needs MOUNT_ID or stops
-        mount bpffs "$BPFFS" -t bpf || return 1
-        top=$(topmount) || { echo "cannot read /proc/self/mountinfo" >&2; return 1; }
-        set -- $top
-        [ "${2:-}" = bpf ] || { echo "no bpffs on $BPFFS after mounting it" >&2; return 1; }
-        MOUNT_ID=$1
-    elif [ "$fs" != bpf_fs ]; then echo "$BPFFS holds a $fs file system, not bpffs" >&2; return 1; fi
+    [ "$fs" = bpf_fs ] || { echo "no bpffs on $BPFFS after mounting it, but $fs" >&2; return 1; }
+    left=$(ls -A "$BPFFS") || { echo "cannot list $BPFFS" >&2; return 1; }
+    [ -z "$left" ] || { echo "the new bpffs on $BPFFS is not empty" >&2; return 1; }
 }
 cleanup() {
-    local rc=$? bad=0 left top
+    local rc=$? bad=0
     if [ $OURS = 1 ] && [ -e "$BPFFS/pipeline$ID" ]; then
         nikss-ctl pipeline unload id "$ID" > /dev/null || { echo "CLEANUP: nikss-ctl could not unload pipeline $ID"; bad=1; }
         [ ! -e "$BPFFS/pipeline$ID" ] || { echo "CLEANUP: $BPFFS/pipeline$ID is still there"; bad=1; }
     fi
-    # Unmount only this run's own mount (by its ID), only if it is on top and empty; stop if that cannot be told.
-    if [ $MOUNTED = 1 ]; then
-        if ! top=$(topmount); then echo "CLEANUP: cannot read /proc/self/mountinfo"; bad=1
-        else
-            set -- $top
-            if [ -z "${1:-}" ]; then :   # nothing is mounted there
-            elif [ -z "$MOUNT_ID" ] || [ "$1" != "$MOUNT_ID" ]; then echo "CLEANUP: $BPFFS is mount $1, not this run's (${MOUNT_ID:-unknown}); left alone"; bad=1
-            elif ! left=$(ls -A "$BPFFS"); then echo "CLEANUP: cannot list $BPFFS"; bad=1
-            elif [ -n "$left" ]; then echo "CLEANUP: $BPFFS, which this run mounted, is not empty; left mounted"; bad=1
-            elif ! umount "$BPFFS"; then echo "CLEANUP: could not unmount $BPFFS"; bad=1
-            elif ! top=$(topmount); then echo "CLEANUP: cannot read /proc/self/mountinfo after unmounting"; bad=1
-            else set -- $top; [ "${1:-}" != "$MOUNT_ID" ] || { echo "CLEANUP: $BPFFS is still this run's mount"; bad=1; }
-            fi
-        fi
-    fi
+    # This run's bpffs goes away with its mount namespace: nothing is unmounted.
     if [ -n "$P" ]; then
         rm -rf -- "$P" || bad=1
         [ ! -e "$P" ] || { echo "CLEANUP: could not remove $P"; bad=1; }
@@ -151,6 +142,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+private_ns || exit 1
 # One run at a time: a lock for these runs, and ../run.sh's lock for the pipeline number, /run/katran-bench-<id>.lock
 # (for pipeline 93 the same lock as ../run.sh with PIPELINE_ID=93).
 exec 8> /run/katran-fixtures.lock; flock -n 8 || { echo "another fixtures run is going on" >&2; exit 1; }
@@ -164,7 +156,7 @@ echo "copied and checked into $P"
 
 # Load the P4 port with nikss-ctl and configure it from provision.txt: every VIP, and for each VIP whose servers
 # have its address family, one ActionSelector group with those servers (Katran has a ring per VIP).
-mount_bpffs
+mount_bpffs || exit 1
 [ ! -e "$BPFFS/pipeline$ID" ] || { echo "nikss pipeline $ID exists already; set PIPELINE_ID to a free number" >&2; exit 1; }
 OURS=1   # from here on the pipeline number is ours, also if loading fails half-way
 nikss-ctl pipeline load id "$ID" "$P/p4.o"

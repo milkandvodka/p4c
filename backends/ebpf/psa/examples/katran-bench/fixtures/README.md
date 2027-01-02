@@ -20,7 +20,7 @@ Katran's test setup:
 
 ```
 ./run.sh --build <katran> <folly> <build dir>                                        # no root
-sudo env PATH="$PATH" [PIPELINE_ID=93] [CALLS=1000000] [ORDER=0] ./run.sh --run <build dir>
+sudo unshare --mount --propagation private env PATH="$PATH" [PIPELINE_ID=93] [CALLS=1000000] [ORDER=0] ./run.sh --run <build dir>
 ```
 
 `<katran>` is a Katran checkout, `<folly>` folly at the revision Katran pins in
@@ -29,8 +29,10 @@ sudo env PATH="$PATH" [PIPELINE_ID=93] [CALLS=1000000] [ORDER=0] ./run.sh --run 
 the two programs below, runs every check that needs no root, and writes `SHA256SUMS`. `--run` builds
 nothing: it copies those files into a private directory, checks them against `SHA256SUMS`, loads the P4
 port with nikss-ctl, and runs the output check and the timing. Its last line is `SESSION_OK` only if
-everything passed and it cleaned up (pipeline unloaded and its pin directory gone, bpffs unmounted if it
-mounted it, its directory removed). One `--run` at a time: it takes its own lock and, for the pipeline
+everything passed and it cleaned up (pipeline unloaded and its pin directory gone, its directory removed). It runs
+only in its own mount namespace (`sudo unshare --mount --propagation private`, as the wrapper calls it) and
+mounts a fresh bpffs there, which no other process sees and which goes away with the namespace, so it never
+unmounts anything. One `--run` at a time: it takes its own lock and, for the pipeline
 number, the same lock as `../run.sh` (`/run/katran-bench-<id>.lock`; for pipeline 93, `../run.sh` with
 `PIPELINE_ID=93`); other tools that load nikss pipelines do not take these locks.
 
