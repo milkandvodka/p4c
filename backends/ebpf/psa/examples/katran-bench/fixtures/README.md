@@ -125,8 +125,9 @@ for every counter of `stats`, `reals_stats`, `lru_miss_stats`, `server_id_stats`
 the new-connection rate; its output is checked again after the block, outside the measured calls, and
 every call's verdict is checked. The programs' order alternates between sessions (`ORDER`).
 
-Katran's flood check (`is_under_flood`, over 125,000 new connections a second on a CPU) is on for most
-measured calls. With `F_LRU_BYPASS` it skips only what the bypass skips anyway (the LRU update), the
+Katran's flood check (`is_under_flood`, over 125,000 new connections a second on a CPU) is read at the end of
+each measured block; each block's line says whether it was on then, and the summary counts those blocks. When it
+is on, with `F_LRU_BYPASS` it skips only what the bypass skips anyway (the LRU update), the
 insertion of a new LRU entry for a QUIC server id (the entry exists after the warm-up call), and, for #36
 (the VIP with UDP flow migration), the down-real lookup of `check_udp_flow_migration`. That lookup finds
 nothing either way here (no real is chosen yet, real index 0), so the counts are the same and cannot show

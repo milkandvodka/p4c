@@ -100,19 +100,46 @@ SRC=$(realpath "$2"); ID=${PIPELINE_ID:-93}; CALLS=${CALLS:-1000000}; ORDER=${OR
 case "$ID" in ''|0*|*[!0-9]*|??????????*) echo "PIPELINE_ID must be a number from 1 to 999999999, without leading zeros" >&2; exit 2;; esac
 case "$CALLS" in ''|0*|*[!0-9]*|??????????*) echo "CALLS must be a positive number" >&2; exit 2;; esac
 case "$ORDER" in ''|*[!0-9]*|?????*) echo "ORDER must be a number" >&2; exit 2;; esac
-P=""; MOUNTED=0; OURS=0; DONE=0; BPFFS=/sys/fs/bpf
+P=""; MOUNTED=0; MOUNT_ID=""; OURS=0; DONE=0; BPFFS=/sys/fs/bpf
+# The mount on top at $BPFFS: "<mount ID> <file system type>", or nothing (/proc/self/mountinfo lists stacked mounts
+# in the order they were made).
+topmount() {
+    awk -v m="$BPFFS" '$5 == m { id = $1; t = ""; for (i = 7; i <= NF; i++) if ($i == "-") { t = $(i + 1); break } }
+                       END { if (id != "") print id, t }' /proc/self/mountinfo
+}
+# bpffs on $BPFFS if nothing is there, remembering this run's mount by its ID.
+mount_bpffs() {
+    local fs top
+    fs=$(stat -f -c %T "$BPFFS") || { echo "cannot stat $BPFFS" >&2; return 1; }
+    if [ "$fs" = sysfs ]; then
+        MOUNTED=1   # before mounting, so that a signal cannot lose it: cleanup then needs MOUNT_ID or stops
+        mount bpffs "$BPFFS" -t bpf || return 1
+        top=$(topmount) || { echo "cannot read /proc/self/mountinfo" >&2; return 1; }
+        set -- $top
+        [ "${2:-}" = bpf ] || { echo "no bpffs on $BPFFS after mounting it" >&2; return 1; }
+        MOUNT_ID=$1
+    elif [ "$fs" != bpf_fs ]; then echo "$BPFFS holds a $fs file system, not bpffs" >&2; return 1; fi
+}
 cleanup() {
-    local rc=$? bad=0 left
+    local rc=$? bad=0 left top
     if [ $OURS = 1 ] && [ -e "$BPFFS/pipeline$ID" ]; then
         nikss-ctl pipeline unload id "$ID" > /dev/null || { echo "CLEANUP: nikss-ctl could not unload pipeline $ID"; bad=1; }
         [ ! -e "$BPFFS/pipeline$ID" ] || { echo "CLEANUP: $BPFFS/pipeline$ID is still there"; bad=1; }
     fi
-    # MOUNTED is set before the mount, so a signal cannot lose it; unmount only what is then a bpffs, and only empty
-    if [ $MOUNTED = 1 ] && [ "$(stat -f -c %T $BPFFS)" = bpf_fs ]; then
-        if ! left=$(ls -A $BPFFS); then echo "CLEANUP: cannot list $BPFFS"; bad=1
-        elif [ -n "$left" ]; then echo "CLEANUP: $BPFFS, which this run mounted, is not empty; left mounted"; bad=1
-        elif ! umount $BPFFS; then echo "CLEANUP: could not unmount $BPFFS"; bad=1
-        elif [ "$(stat -f -c %T $BPFFS)" = bpf_fs ]; then echo "CLEANUP: $BPFFS is still a bpffs"; bad=1; fi
+    # Unmount only this run's own mount (by its ID), only if it is on top and empty; stop if that cannot be told.
+    if [ $MOUNTED = 1 ]; then
+        if ! top=$(topmount); then echo "CLEANUP: cannot read /proc/self/mountinfo"; bad=1
+        else
+            set -- $top
+            if [ -z "${1:-}" ]; then :   # nothing is mounted there
+            elif [ -z "$MOUNT_ID" ] || [ "$1" != "$MOUNT_ID" ]; then echo "CLEANUP: $BPFFS is mount $1, not this run's (${MOUNT_ID:-unknown}); left alone"; bad=1
+            elif ! left=$(ls -A "$BPFFS"); then echo "CLEANUP: cannot list $BPFFS"; bad=1
+            elif [ -n "$left" ]; then echo "CLEANUP: $BPFFS, which this run mounted, is not empty; left mounted"; bad=1
+            elif ! umount "$BPFFS"; then echo "CLEANUP: could not unmount $BPFFS"; bad=1
+            elif ! top=$(topmount); then echo "CLEANUP: cannot read /proc/self/mountinfo after unmounting"; bad=1
+            else set -- $top; [ "${1:-}" != "$MOUNT_ID" ] || { echo "CLEANUP: $BPFFS is still this run's mount"; bad=1; }
+            fi
+        fi
     fi
     if [ -n "$P" ]; then
         rm -rf -- "$P" || bad=1
@@ -137,9 +164,7 @@ echo "copied and checked into $P"
 
 # Load the P4 port with nikss-ctl and configure it from provision.txt: every VIP, and for each VIP whose servers
 # have its address family, one ActionSelector group with those servers (Katran has a ring per VIP).
-FS=$(stat -f -c %T $BPFFS)
-if [ "$FS" = sysfs ]; then MOUNTED=1; mount bpffs $BPFFS -t bpf
-elif [ "$FS" != bpf_fs ]; then echo "$BPFFS holds a $FS file system, not bpffs" >&2; exit 1; fi
+mount_bpffs
 [ ! -e "$BPFFS/pipeline$ID" ] || { echo "nikss pipeline $ID exists already; set PIPELINE_ID to a free number" >&2; exit 1; }
 OURS=1   # from here on the pipeline number is ours, also if loading fails half-way
 nikss-ctl pipeline load id "$ID" "$P/p4.o"

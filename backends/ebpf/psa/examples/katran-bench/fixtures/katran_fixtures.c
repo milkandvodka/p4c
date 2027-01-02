@@ -355,7 +355,12 @@ static int fixture_vip(const struct fixture *f) {
     return v >= 0 ? v : vip_find(v6, dst, 0, proto);
 }
 // Katran's per-real byte count of a packet (pkt_bytes, parse_l3_headers): IPv4 total length, IPv6 payload length.
-static u32 pkt_bytes(const struct fixture *f) { return f->in[12] == 8 ? (u32)(f->in[16] << 8 | f->in[17]) : (u32)(f->in[18] << 8 | f->in[19]); }
+static u32 pkt_bytes(const struct fixture *f) {
+    const u8 *p = f->in;
+    if (p[12] == 8 && p[13] == 0 && f->inlen >= 34) return p[16] << 8 | p[17];
+    if (p[12] == 0x86 && p[13] == 0xdd && f->inlen >= 54) return p[18] << 8 | p[19];
+    return 0;
+}
 // Katran's flow key of a TCP or UDP packet to a VIP, as it keys its LRU (parse_tcp/parse_udp, lookup_vip: a VIP for
 // all ports drops the destination port; process_packet: F_HASH_NO_SRC_PORT drops the source port).
 static int flow_of(const struct fixture *f, int v, struct flow_key *k) {
