@@ -147,10 +147,10 @@ void UBPFControlBodyTranslator::processMethod(const P4::ExternMethod *method) {
         auto pRegister = control->getRegister(name);
 
         if (method->method->name.name == UBPFModel::instance.registerModel.write.name) {
-            pRegister->emitKeyInstance(builder, method->expr);
+            pRegister->emitKeyInstance(builder, method->expr, this);
         }
 
-        pRegister->emitMethodInvocation(builder, method);
+        pRegister->emitMethodInvocation(builder, method, this);
         return;
     }
     ::P4::error(ErrorType::ERR_UNEXPECTED, "%1%: Unexpected method call", method->expr);
@@ -333,9 +333,9 @@ bool UBPFControlBodyTranslator::emitRegisterRead(const IR::AssignmentStatement *
     auto pathExpr = method->method->to<IR::Member>()->expr->to<IR::PathExpression>();
     auto registerName = pathExpr->path->name.name;
     auto pRegister = control->getRegister(registerName);
-    pRegister->emitKeyInstance(builder, method);
+    pRegister->emitKeyInstance(builder, method, this);
 
-    auto etype = UBPFTypeFactory::instance->create(pRegister->keyType);
+    auto etype = UBPFTypeFactory::instance->create(pRegister->valueType);
     auto tmp = control->program->refMap->newName("tmp");
     etype->declare(builder, tmp, true);
     builder->endOfStatement(true);

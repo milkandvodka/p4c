@@ -35,14 +35,30 @@ class UbpfActionTranslationVisitor : public EBPF::ActionTranslationVisitor,
     }
 
     /// CodeGenInspector copies values wider than 64 bits; the control body translator assigns
-    /// them as scalars.
+    /// them as scalars. A register read opens a block for its lookup, which is closed right after
+    /// the read, so that a lookup miss leaves the target unchanged and the action goes on.
     bool preorder(const IR::AssignmentStatement *a) override {
-        auto *type = UBPFTypeFactory::instance->create(typeMap->getType(a->left));
-        if (auto *scalar = type->to<UBPFScalarType>()) {
-            if (!UBPFScalarType::generatesScalar(scalar->widthInBits()))
-                return EBPF::CodeGenInspector::preorder(a);
+        size_t lookups = registersLookups.size();
+        if (!isRegisterRead(a)) {
+            auto *type = UBPFTypeFactory::instance->create(typeMap->getType(a->left));
+            if (auto *scalar = type->to<UBPFScalarType>()) {
+                if (!UBPFScalarType::generatesScalar(scalar->widthInBits()))
+                    return EBPF::CodeGenInspector::preorder(a);
+            }
         }
-        return UBPFControlBodyTranslator::preorder(a);
+        UBPFControlBodyTranslator::preorder(a);
+        if (registersLookups.size() > lookups) {
+            builder->newline();
+            builder->blockEnd(true);
+            registersLookups.pop_back();
+        }
+        return false;
+    }
+
+    static bool isRegisterRead(const IR::AssignmentStatement *a) {
+        auto *method = a->right->to<IR::MethodCallExpression>();
+        auto *member = method ? method->method->to<IR::Member>() : nullptr;
+        return member && member->member.name == UBPFModel::instance.registerModel.read.name;
     }
 
     /// CodeGenInspector masks the result to the width of its type; the control body translator
@@ -59,13 +75,7 @@ class UbpfActionTranslationVisitor : public EBPF::ActionTranslationVisitor,
     }
 
     bool preorder(const IR::P4Action *act) override {
-        EBPF::ActionTranslationVisitor::preorder(act);
-        // Close the blocks that register reads open, as UBPFControl::emit does.
-        for (size_t i = 0; i < registersLookups.size(); i++) {
-            builder->newline();
-            builder->blockEnd(true);
-        }
-        return false;
+        return EBPF::ActionTranslationVisitor::preorder(act);
     }
 };
 

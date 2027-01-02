@@ -20,10 +20,16 @@ class UBPFRegister final : public UBPFTableBase {
 
     void emitInstance(EBPF::CodeBuilder *builder);
     void emitRegisterRead(EBPF::CodeBuilder *builder, const IR::MethodCallExpression *expression);
-    void emitRegisterWrite(EBPF::CodeBuilder *builder, const IR::MethodCallExpression *expression);
-    void emitMethodInvocation(EBPF::CodeBuilder *builder, const P4::ExternMethod *method);
-    void emitKeyInstance(EBPF::CodeBuilder *builder, const IR::MethodCallExpression *expression);
-    cstring emitValueInstanceIfNeeded(EBPF::CodeBuilder *builder, const IR::Argument *arg_value);
+    // The arguments are translated by @p visitor, the translator of the control body or action
+    // that calls the method.
+    void emitRegisterWrite(EBPF::CodeBuilder *builder, const IR::MethodCallExpression *expression,
+                           EBPF::CodeGenInspector *visitor);
+    void emitMethodInvocation(EBPF::CodeBuilder *builder, const P4::ExternMethod *method,
+                              EBPF::CodeGenInspector *visitor);
+    void emitKeyInstance(EBPF::CodeBuilder *builder, const IR::MethodCallExpression *expression,
+                         EBPF::CodeGenInspector *visitor);
+    cstring emitValueInstance(EBPF::CodeBuilder *builder, const IR::Argument *arg_value,
+                              EBPF::CodeGenInspector *visitor);
 };
 
 }  // namespace P4::UBPF
