@@ -29,8 +29,10 @@ sudo env PATH="$PATH" [PIPELINE_ID=93] [CALLS=1000000] [ORDER=0] ./run.sh --run 
 the two programs below, runs every check that needs no root, and writes `SHA256SUMS`. `--run` builds
 nothing: it copies those files into a private directory, checks them against `SHA256SUMS`, loads the P4
 port with nikss-ctl, and runs the output check and the timing. Its last line is `SESSION_OK` only if
-everything passed and it cleaned up (pipeline unloaded, bpffs unmounted if it mounted it, its directory
-removed).
+everything passed and it cleaned up (pipeline unloaded and its pin directory gone, bpffs unmounted if it
+mounted it, its directory removed). One `--run` at a time: it takes its own lock and, for the pipeline
+number, the same lock as `../run.sh` (`/run/katran-bench-<id>.lock`; for pipeline 93, `../run.sh` with
+`PIPELINE_ID=93`); other tools that load nikss pipelines do not take these locks.
 
 ## How the fixtures and the configuration are made
 
@@ -62,12 +64,14 @@ and sends the fixtures in order, as `BpfTester::testFromFixture` does. For each 
 - exactly the counts that `balancer.bpf.c` and `parse_quic` make for it after the fixtures before it
   (the table `expect_fixture` in `katran_fixtures.c`): the packet to a VIP, the LRU miss or hit, TCP SYN
   and other misses, and for QUIC the route (ring, server id, no id), the connection-id version, whether
-  the id is mapped, and whether the flow's LRU entry already held the id's server;
+  the id is mapped, and whether the flow's LRU entry already held the id's server. The ICMP errors #10 and
+  #11 count for the VIP of the flow they quote, as a SYN of it;
 - for a flow to a VIP with an LRU, that its `fallback_cache` entry afterwards holds the server the packet
   went to (22 fixtures).
 
 So a QUIC fixture cannot pass by the LRU where it should be routed by its server id. The 12 server ids are
-read back from the loaded map. Katran's packet counters per action and per server must match the
+read back from the loaded map, and the data must be the base fixtures' configuration exactly (the VIPs
+with their addresses, ports, protocols, flags and servers, the reals, the server ids, the down real). Katran's packet counters per action and per server must match the
 fixtures; its totals are printed next to upstream's constants in `KatranTestUtil.cpp`, which differ.
 
 Then the P4 port, loaded by `run.sh` with every VIP and, for each VIP whose servers have its address
@@ -115,13 +119,18 @@ remembers; with the bypass they must give, exactly, the flow's ring choice (#24'
 are not timed for Katran. Any other result stops the run.
 
 Before timing, each Katran fixture's path is taken from one untimed call after a warm-up call: its counts
-per call (the ring on every packet, an LRU hit, or a server id). Every measured block starts after a
-warm-up call and must count exactly its number of calls times that, for every counter of `stats`,
-`reals_stats`, `lru_miss_stats`, `server_id_stats` and `quic_stats_map` but the new-connection rate; its
-output is checked again after the block, outside the measured calls, and every call's verdict is
-checked. Katran's flood check (`is_under_flood`, over 125,000 new connections a second) is on for most
-measured calls; with `F_LRU_BYPASS` it only skips work the bypass already skips, and the counts show the
-same path either way. The programs' order alternates between sessions (`ORDER`).
+per call must be the table `expect_perf` (the ring on every packet, an LRU hit for #5, or a server id).
+Every measured block starts after a warm-up call and must count exactly its number of calls times that,
+for every counter of `stats`, `reals_stats`, `lru_miss_stats`, `server_id_stats` and `quic_stats_map` but
+the new-connection rate; its output is checked again after the block, outside the measured calls, and
+every call's verdict is checked. The programs' order alternates between sessions (`ORDER`).
+
+Katran's flood check (`is_under_flood`, over 125,000 new connections a second on a CPU) is on for most
+measured calls. With `F_LRU_BYPASS` it skips only what the bypass skips anyway (the LRU update), the
+insertion of a new LRU entry for a QUIC server id (the entry exists after the warm-up call), and, for #36
+(the VIP with UDP flow migration), the down-real lookup of `check_udp_flow_migration`. That lookup finds
+nothing either way here (no real is chosen yet, real index 0), so the counts are the same and cannot show
+which path ran: #36's time may include the lookup or not. #36 is timed for Katran only.
 
 - **A**, as `BpfTester::testPerfFromFixture`: `CALLS` (1,000,000, `katran_tester`'s default) calls in a
   row per fixture and program, with an output buffer; the mean of the durations the kernel reports.

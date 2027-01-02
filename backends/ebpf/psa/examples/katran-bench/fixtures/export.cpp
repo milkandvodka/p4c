@@ -284,8 +284,8 @@ std::vector<uint32_t> oneShot(katran::ConsistentHash &&ch, const std::vector<kat
     return r;
 }
 
-// Checks of the rings that do not need a reference ring; a wrong ring is also caught by the fixtures
-// themselves, which name the server that Katran must pick.
+// Checks of the rings that need no reference ring. The fixtures check the rings too, but only at the positions
+// their flows hash to (they name the server that Katran must pick).
 void checkRings(katran::KatranLb &lb) {
     for (auto &v : lb.vips) {
         uint32_t num = v.vip.getVipNum();

@@ -36,6 +36,7 @@
 #define F_LRU_BYPASS 2
 #define F_HASH_DPORT_ONLY 8
 #define F_HASH_SRC_DST_PORT 128
+#define F_UDP_FLOW_MIGRATION 512
 #define BENCH_CPU 2
 #define PKT 4096                 // output buffer
 #define MAXIN (PKT - 64)         // longest fixture packet: room for an outer header in PKT
@@ -69,14 +70,51 @@ static u8 mac[6]; static int nmac; static u32 *rings;
 static struct { char addr[64]; u64 pkts, bytes; } ureal[NREAL]; static int nureal;
 static u32 ho_size, ho_off;    // struct xdp2tc_metadata in p4.o: its size and where pkt_ether_type is
 
+// What prepareLbData() configures for the base fixtures (KatranTestProvision.cpp:86-105, 108-210; FIXTURES-SPEC.md
+// 2.2, 2.3): provision.txt must be exactly this, VIP numbers 0 to 10 and real numbers 1 to 6 in this order.
+static const struct { const char *addr; u16 port; u8 proto; u32 flags[2]; const char *members; } want_vip[NVIP] = {
+    {"10.200.1.1", 80, 17, {0, 2}, "1 2 3"}, {"10.200.1.1", 80, 6, {0, 2}, "1 2 3"}, {"10.200.1.2", 0, 6, {0, 2}, "1 2 3"},
+    {"10.200.1.4", 0, 6, {8, 10}, "1 2 3"}, {"10.200.1.3", 80, 6, {0, 0}, "4 5 6"}, {"fc00:1::1", 80, 6, {0, 2}, "4 5 6"},
+    {"10.200.1.5", 443, 17, {4, 6}, "1 2 3"}, {"fc00:1::2", 443, 17, {4, 6}, "4 5 6"}, {"10.200.1.6", 80, 17, {512, 514}, "1 2 3"},
+    {"10.200.1.99", 80, 6, {0, 0}, ""}, {"fc00:1::11", 80, 17, {0, 0}, ""}};
+static const char *want_real[NREAL] = {"10.0.0.1", "10.0.0.2", "10.0.0.3", "fc00::1", "fc00::2", "fc00::3"};
+static const u32 want_quic[NQUIC][2] = {{1022, 1}, {1023, 2}, {1025, 3}, {1024, 4}, {1026, 5}, {1027, 6}, {0x030000 | 1022, 1},
+    {0x030000 | 1023, 2}, {0x030000 | 1025, 3}, {0x030000 | 1024, 4}, {0x030000 | 1026, 5}, {0x030000 | 1027, 6}};
+static const u32 want_down[2] = {8, 1};             // VIP 10.200.1.6:80 UDP, real 10.0.0.1
+static const u8 want_mac[6] = {0, 0, 0xde, 0xad, 0xbe, 0xaf};
+static int addr(const char *s, u8 *a);
+static void check_provisioning(void) {
+    u8 a[16];
+    if (memcmp(mac, want_mac, 6)) DIE("provision.txt: not the MAC of the base fixtures' configuration");
+    for (int r = 0; r < NREAL; r++) {
+        int v6 = addr(want_real[r], a);
+        if (real[r].num != (u32)r + 1 || real[r].v6 != v6 || memcmp(real[r].a, a, 16)) DIE("provision.txt: real %d is not %s", r + 1, want_real[r]);
+    }
+    for (int v = 0; v < NVIP; v++) {
+        char m[64] = ""; size_t o = 0; int v6 = addr(want_vip[v].addr, a);
+        for (int i = 0; i < vip[v].nm; i++) o += snprintf(m + o, sizeof m - o, "%s%u", i ? " " : "", vip[v].m[i]);
+        if (vip[v].v6 != v6 || memcmp(vip[v].a, a, 16) || vip[v].port != want_vip[v].port || vip[v].proto != want_vip[v].proto ||
+            vip[v].flags[0] != want_vip[v].flags[0] || vip[v].flags[1] != want_vip[v].flags[1] || strcmp(m, want_vip[v].members))
+            DIE("provision.txt: VIP %d is not %s:%u/%u, flags %u/%u, reals %s", v, want_vip[v].addr, want_vip[v].port, want_vip[v].proto,
+                want_vip[v].flags[0], want_vip[v].flags[1], *want_vip[v].members ? want_vip[v].members : "none");
+    }
+    for (int q = 0; q < NQUIC; q++) {
+        int found = 0;
+        for (int i = 0; i < nquic; i++) found |= quic[i][0] == want_quic[q][0] && quic[i][1] == want_quic[q][1];
+        if (!found) DIE("provision.txt: no server id %u for real %u", want_quic[q][0], want_quic[q][1]);
+    }
+    if (down[0][0] != want_down[0] || down[0][1] != want_down[1]) DIE("provision.txt: the down real is not real 1 of VIP 8");
+}
+
 static const char *verdict(u32 r) { static const char *v[] = {"ABORTED", "DROP", "PASS", "TX", "REDIRECT"}; return r < 5 ? v[r] : "?"; }
 static u64 unum(const char *s, u64 max, const char *what) {   // a decimal number up to max, or stop
     u64 v = 0;
     if (!s || !*s) DIE("%s: no number", what);
     for (const char *c = s; *c; c++) {
         if (*c < '0' || *c > '9') DIE("%s: not a number: %s", what, s);
-        if (v > (max - (u64)(*c - '0')) / 10) DIE("%s: out of range: %s", what, s);
-        v = v * 10 + (u64)(*c - '0');
+        u64 digit = (u64)(*c - '0');
+        if (v > max / 10 || (v == max / 10 && digit > max % 10)) DIE("%s: out of range: %s", what, s);
+        v = v * 10 + digit;
     }
     return v;
 }
@@ -184,6 +222,7 @@ static void load_data(const char *dir) {
         DIE("the data has %d fixtures, %d VIPs, %d reals, %d server ids, %d down reals, %d upstream real counts, %d MACs; "
             "the base fixtures' configuration has %d, %d, %d, %d, %d, %d, 1", nfx, nvip, nreal, nquic, ndown, nureal, nmac,
             NFX, NVIP, NREAL, NQUIC, NDOWN, NREAL);
+    check_provisioning();
     f = open_in(dir, "rings.bin");
     size_t n = (size_t)nvip * RING; rings = malloc(n * 4);
     if (!rings || fread(rings, 4, n, f) != n || fgetc(f) != EOF) DIE("rings.bin does not hold %d rings", nvip);
@@ -220,10 +259,21 @@ static const char *expect_fixture[NFX + 1] = {
     [26] = "vip fb v1 mismatch cid", [27] = "vip fb v1 match cid", [28] = "vip fb miss initial", [29] = "vip fb ch",
     [30] = "vip fb v1 mismatch cid", [31] = "vip fb v1 invalid ch", [32] = "vip fb zero ch", [34] = "vip fb v2 match cid",
     [35] = "vip fb v2 invalid ch", [36] = "vip fb miss", [37] = "vip fb v3 mismatch cid", [38] = "vip fb ch"};
-static void expected_counts(const struct fixture *f, long *e) {
+// In the perf configuration (prepareLbData(lb, true)), per call, once a warm-up call has settled the flow's state:
+// F_LRU_BYPASS sends every packet to the ring, an LRU miss each time, but on 10.200.1.3:80 (#5), whose VIP keeps its
+// LRU: a hit. A QUIC packet with a mapped server id goes to its real and finds it in the flow's LRU entry (match).
+// #10 and #11, ICMP errors, count as the SYNs of the flows they quote. Not for the fixtures that are not timed for
+// Katran (#29, #31, #32, #35, #38).
+static const char *expect_perf[NFX + 1] = {
+    [1] = "vip fb miss", [2] = "vip fb miss nonsyn", [3] = "vip fb miss nonsyn", [4] = "vip fb miss nonsyn", [5] = "vip fb",
+    [6] = "vip fb miss nonsyn", [7] = "vip fb miss nonsyn", [10] = "vip fb miss syn", [11] = "vip fb miss syn",
+    [18] = "vip fb miss nonsyn", [19] = "vip fb miss nonsyn", [20] = "vip fb miss nonsyn", [24] = "vip fb miss initial",
+    [25] = "vip fb miss initial", [26] = "vip fb v1 match cid", [27] = "vip fb v1 match cid", [28] = "vip fb miss initial",
+    [30] = "vip fb v1 match cid", [34] = "vip fb v2 match cid", [36] = "vip fb miss", [37] = "vip fb v3 match cid"};
+static void expected_counts(const struct fixture *f, long *e, const char **table) {
     memset(e, 0, NAMED * sizeof *e);
     e[C_XDP] = 1; e[f->ret == XDP_TX ? C_TX : f->ret == XDP_DROP ? C_DROP : C_PASS] = 1;
-    char s[128]; snprintf(s, sizeof s, "%s", expect_fixture[f->n] ? expect_fixture[f->n] : ""); char *save;
+    char s[128]; snprintf(s, sizeof s, "%s", table[f->n] ? table[f->n] : ""); char *save;
     for (char *t = strtok_r(s, " ", &save); t; t = strtok_r(NULL, " ", &save)) {
         int k = 0; while (k < NAMED && strcmp(cname[k], t)) k++;
         if (k == NAMED) DIE("unknown counter %s", t);
@@ -281,16 +331,31 @@ static int vip_find(int v6, const u8 *dst, u16 port, u8 proto) {
     for (int v = 0; v < nvip; v++) if (vip[v].v6 == v6 && !memcmp(vip[v].a, dst, v6 ? 16 : 4) && vip[v].port == port && vip[v].proto == proto) return v;
     return -1;
 }
-// The VIP of a fixture's input packet, as Katran's lookup_vip: the exact port, then port 0.
+// The VIP of a fixture's input packet, as Katran's lookup_vip: the exact port, then port 0. An ICMP error (parse_icmp:
+// IPv4 destination unreachable quoting an IPv4 header without options; parse_icmpv6: packet too big or destination
+// unreachable) is looked up by the flow it quotes, reversed: the quoted source address and port (parse_tcp, parse_udp).
 static int fixture_vip(const struct fixture *f) {
-    const u8 *p = f->in, *ip = p + 14, *dst; int v6, l4; u8 proto;
-    if (p[12] == 8 && p[13] == 0 && f->inlen >= 34) { v6 = 0; proto = ip[9]; dst = ip + 16; l4 = 14 + (ip[0] & 15) * 4; }
-    else if (p[12] == 0x86 && p[13] == 0xdd && f->inlen >= 54) { v6 = 1; proto = ip[6]; dst = ip + 24; l4 = 54; }
-    else return -1;
-    u16 port = (proto == 6 || proto == 17) && f->inlen >= (u32)l4 + 4 ? p[l4 + 2] << 8 | p[l4 + 3] : 0;
+    const u8 *p = f->in, *dst; u32 n = f->inlen, l4; int v6; u8 proto; u16 port = 0;
+    if (p[12] == 8 && p[13] == 0 && n >= 34) {
+        v6 = 0; proto = p[23]; dst = p + 30; l4 = 14 + (p[14] & 15) * 4;
+        if (proto == 1) {   // ICMP
+            if (n < l4 + 8 + 20 || p[l4] != 3 || (p[l4 + 8] & 15) != 5) return -1;
+            const u8 *q = p + l4 + 8; proto = q[9]; dst = q + 12; l4 += 8 + 20;
+            if ((proto == 6 || proto == 17) && n >= l4 + 2) port = p[l4] << 8 | p[l4 + 1];
+        } else if ((proto == 6 || proto == 17) && n >= l4 + 4) port = p[l4 + 2] << 8 | p[l4 + 3];
+    } else if (p[12] == 0x86 && p[13] == 0xdd && n >= 54) {
+        v6 = 1; proto = p[20]; dst = p + 38; l4 = 54;
+        if (proto == 58) {   // ICMPv6
+            if (n < 54 + 8 + 40 || (p[54] != 1 && p[54] != 2)) return -1;
+            const u8 *q = p + 62; proto = q[6]; dst = q + 8; l4 = 102;
+            if ((proto == 6 || proto == 17) && n >= l4 + 2) port = p[l4] << 8 | p[l4 + 1];
+        } else if ((proto == 6 || proto == 17) && n >= l4 + 4) port = p[l4 + 2] << 8 | p[l4 + 3];
+    } else return -1;
     int v = vip_find(v6, dst, port, proto);
     return v >= 0 ? v : vip_find(v6, dst, 0, proto);
 }
+// Katran's per-real byte count of a packet (pkt_bytes, parse_l3_headers): IPv4 total length, IPv6 payload length.
+static u32 pkt_bytes(const struct fixture *f) { return f->in[12] == 8 ? (u32)(f->in[16] << 8 | f->in[17]) : (u32)(f->in[18] << 8 | f->in[19]); }
 // Katran's flow key of a TCP or UDP packet to a VIP, as it keys its LRU (parse_tcp/parse_udp, lookup_vip: a VIP for
 // all ports drops the destination port; process_packet: F_HASH_NO_SRC_PORT drops the source port).
 static int flow_of(const struct fixture *f, int v, struct flow_key *k) {
@@ -412,7 +477,8 @@ static int p4_selftest(void) {
         p4_model(f, &vi);
         memcpy(o, f->in, f->inlen);
         if (k == M_PASS) { o[12] = 8; o[13] = 0; }
-        if (k == M_FWD && vi >= 0) {
+        if (k == M_FWD && (vi < 0 || !has_group(&vip[vi]))) { printf("  #%d: class N forwarding without a VIP with a group\n", f->n); bad = 1; continue; }
+        if (k == M_FWD) {
             const struct vipc *v = &vip[vi]; const u8 *in = f->in + 14; u8 *x = o + 14; u32 h = v->v6 ? 40 : 20;
             if (f->inlen + h > sizeof o) DIE("#%d too long", f->n);
             olen = f->inlen + h; memset(x, 0, h); memcpy(x + h, in, f->inlen - 14);
@@ -621,16 +687,23 @@ static int dry(void) {
         if ((c == 'E' || c == 'N') && (m != kind_of(f->ret) || (m == M_FWD && vi != fixture_vip(f))))
             printf("  #%d: class %c, but katran.p4's rules give %s\n", f->n, c, mname[m]), bad = 1;
         if (c == 'U') printf("  #%d U: katran.p4's rules give: %s%s%s%s\n", f->n, mname[m], vi >= 0 ? " (VIP " : "", vi >= 0 ? vip[vi].addr : "", vi >= 0 ? ")" : "");
-        expected_counts(f, e);   // the expected counts must agree with the fixture's own description
+        expected_counts(f, e, expect_fixture);   // the expected counts must agree with the fixture's own description
         if ((strstr(f->desc, "LRU hit") && e[C_MISS]) || (strstr(f->desc, "LRU miss") && !e[C_MISS])) printf("  #%d: expected counts contradict \"%s\"\n", f->n, f->desc), bad = 1;
         if (f->ret != XDP_TX && e[C_VIP]) printf("  #%d: counts a VIP packet but is not forwarded\n", f->n), bad = 1;
+        int kv = fixture_vip(f);
+        if (e[C_VIP] && kv < 0) printf("  #%d: counts a VIP packet but has no VIP\n", f->n), bad = 1;
+        expected_counts(f, e, expect_perf);   // ... and with the VIP's flags in the perf configuration
+        if (is_skip(f->n) != (expect_perf[f->n] == NULL && f->ret == XDP_TX && kv >= 0)) printf("  #%d: perf counts for a skipped fixture, or none\n", f->n), bad = 1;
+        if (e[C_VIP] && (kv < 0 || (!e[C_CID] && !!e[C_MISS] != !!(vip[kv].flags[1] & F_LRU_BYPASS))))
+            printf("  #%d: perf counts contradict the VIP's F_LRU_BYPASS\n", f->n), bad = 1;
         if (is_skip(f->n)) {   // the alternate output in the perf configuration: #24's flow, #24's outer header
             const struct fixture *t = &fx[ALT_FROM - 1];
-            if (f->ret != XDP_TX || t->outlen != t->inlen + 20 || t->out[12] != 8 || t->out[23] != 4 || f->in[12] != 8 || f->inlen < 42 ||
+            if (f->ret != XDP_TX || t->inlen < 42 || t->outlen != t->inlen + 20 || t->out[12] != 8 || t->out[23] != 4 || f->in[12] != 8 || f->inlen < 42 ||
                 memcmp(f->in + 14 + 12, t->in + 14 + 12, 8) || memcmp(f->in + 34, t->in + 34, 4) || f->in[23] != t->in[23] || f->in[15] != t->in[15])
                 printf("  #%d: not the flow of #%d\n", f->n, ALT_FROM), bad = 1;
         }
     }
+    if (bad) return 1;   // the self-test only on data that has the structure it needs
     bad |= p4_selftest();
     int k = 0; for (int i = 1; i <= NFX; i++) k += p4class[i] == 'E' ? 100 : p4class[i] == 'N' ? 1 : 0;
     if (k != 213) printf("  P4 classes: not 2 E and 13 N\n"), bad = 1;
@@ -648,7 +721,7 @@ static int check(struct katran *k, const char *pipe) {
     for (int i = 0; i < nfx; i++) {
         struct fixture *f = &fx[i]; struct flow_key key; int vi = fixture_vip(f);
         snapshot(k, &a); run(kfd, f->in, f->inlen, out, &olen, &ret); snapshot(k, &b);
-        int ok = exact(f, out, olen, ret); named_delta(&a, &b, d); expected_counts(f, e);
+        int ok = exact(f, out, olen, ret); named_delta(&a, &b, d); expected_counts(f, e, expect_fixture);
         int cok = !memcmp(d, e, sizeof d); good += ok; asexp += cok;
         for (int j = 0; j < NAMED; j++) tot[j] += e[j];
         counted(d, cs, sizeof cs); counted(e, es, sizeof es); cache[0] = 0;
@@ -676,13 +749,13 @@ static int check(struct katran *k, const char *pipe) {
         int ok = s.v1 == want[c][0] && s.v2 == want[c][1]; bad |= !ok;
         printf("  XDP counter %-4s %3llu packets, %5llu bytes; the fixtures: %3llu, %5llu  %s\n", xname[c], s.v1, s.v2, want[c][0], want[c][1], ok ? "same" : "DIFFERENT");
     }
-    for (int r = 0; r < nreal; r++) {   // packets per real: the fixtures' outer destinations
-        u64 w = 0; struct realc *x = &real[r];
-        for (int i = 0; i < nfx; i++) w += out_real(&fx[i]) == x->num;
-        struct lb_stats s = stat(k->reals_stats, x->num); int ok = s.v1 == w; bad |= !ok;
+    for (int r = 0; r < nreal; r++) {   // packets and bytes per real: the fixtures' outer destinations
+        u64 w = 0, wb = 0; struct realc *x = &real[r];
+        for (int i = 0; i < nfx; i++) if (out_real(&fx[i]) == x->num) { w++; wb += pkt_bytes(&fx[i]); }
+        struct lb_stats s = stat(k->reals_stats, x->num); int ok = s.v1 == w && s.v2 == wb; bad |= !ok;
         u64 up = 0, upb = 0; for (int u = 0; u < nureal; u++) if (!strcmp(ureal[u].addr, x->addr)) { up = ureal[u].pkts; upb = ureal[u].bytes; }
-        printf("  real %u %-8s %2llu packets, %4llu bytes; the fixtures: %2llu %s (upstream's counter check expects %llu, %llu)\n",
-               x->num, x->addr, s.v1, s.v2, w, ok ? "same" : "DIFFERENT", up, upb);
+        printf("  real %u %-8s %2llu packets, %4llu bytes; the fixtures: %2llu, %4llu  %s (upstream's counter check expects %llu, %llu)\n",
+               x->num, x->addr, s.v1, s.v2, w, wb, ok ? "same" : "DIFFERENT", up, upb);
     }
     // The totals: measured, from the expected counts above, and KatranTestUtil.cpp:146-157,170 (for information).
     int a1 = vip_find(0, (const u8 *)"\x0a\xc8\x01\x01", 80, 6); if (a1 < 0) DIE("no VIP 10.200.1.1:80 TCP");
@@ -761,6 +834,18 @@ static int gate(int prog, struct fixture *f, const u8 *o, u32 olen, u32 ret, cha
     snprintf(why, wl, "not in the P4 port (%s)", p4missing(f->n));
     return 0;
 }
+// Katran's path per call in the perf configuration: its counts must be expect_perf's.
+static const char *perf_path(const struct fixture *f, const long *d, char *why, size_t wl) {
+    long e[NAMED]; char a[128], b[128]; int vi = fixture_vip(f);
+    expected_counts(f, e, expect_perf);
+    if (memcmp(d, e, sizeof e)) { counted(d, a, sizeof a); counted(e, b, sizeof b); snprintf(why, wl, "counted %s, expected %s", a, b); return NULL; }
+    if (!e[C_VIP]) return "no VIP packet counted (dropped, passed or answered before that)";
+    if (e[C_CID]) return "server id, the LRU entry already the id's real";
+    if (!e[C_MISS]) return "LRU hit (prepareLbData gives this VIP no F_LRU_BYPASS)";
+    if (vi >= 0 && (vip[vi].flags[1] & F_UDP_FLOW_MIGRATION))
+        return "hash ring on every packet (F_LRU_BYPASS); under flood its UDP flow-migration check is skipped, which the counts cannot show";
+    return "hash ring on every packet (F_LRU_BYPASS)";
+}
 static int cmp(const void *a, const void *b) { u32 x = *(u32 *)a, y = *(u32 *)b; return (x > y) - (x < y); }
 static int fd[3]; static u32 want[3][NFX]; static int ok[3][NFX];
 static const char *pname[3] = {"empty", "Katran", "P4"};
@@ -775,7 +860,7 @@ static void same_counts(struct ctr *ref, struct ctr *a, struct ctr *b, u64 calls
 }
 static int timing(struct katran *k, const char *pipe, u32 calls, u32 order) {
     enum { NP = 3, N = 20000, REP = 9, CHUNK = 200 };
-    static u32 t[NP][N]; static struct ctr ref[NFX]; u8 out[PKT], alt[PKT]; u32 olen, ret; char why[200], cs[256];
+    static u32 t[NP][N]; static struct ctr ref[NFX]; u8 out[PKT], alt[PKT]; u32 olen, ret; char why[320], cs[256];
     struct bpf_insn e[] = {{.code = BPF_ALU64 | BPF_MOV | BPF_K, .imm = XDP_TX}, {.code = BPF_JMP | BPF_EXIT}};
     if ((fd[0] = bpf_prog_load(BPF_PROG_TYPE_XDP, "empty", "GPL", e, 2, NULL)) < 0) DIE("cannot load the empty program");
     fd[1] = bpf_program__fd(k->p); fd[2] = pinned(pipe, "xdp_ingress_xdp-ingress");
@@ -809,18 +894,12 @@ static int timing(struct katran *k, const char *pipe, u32 calls, u32 order) {
     // must count exactly its number of calls times this reference (all counters but the new-connection rate).
     printf("\nKatran's path per fixture in this configuration (one call after a warm-up call, counters per call):\n");
     for (int i = 0; i < nfx; i++) {
-        struct fixture *f = &fx[i]; struct ctr a, b; long d[NAMED]; int vi = fixture_vip(f); const char *path;
+        struct fixture *f = &fx[i]; struct ctr a, b; long d[NAMED]; const char *path;
         if (!ok[1][i]) continue;
         validate(1, f); snapshot(k, &a); validate(1, f); snapshot(k, &b);
         ref[i].n = a.n; for (int j = 0; j < a.n; j++) ref[i].v[j] = b.v[j] - a.v[j];
         named_delta(&a, &b, d); counted(d, cs, sizeof cs);
-        int action = f->ret == XDP_TX ? C_TX : f->ret == XDP_DROP ? C_DROP : C_PASS;
-        if (d[C_XDP] != 1 || d[action] != 1 || d[C_TX] + d[C_DROP] + d[C_PASS] != 1) DIE("#%d: XDP counters %s", f->n, cs);
-        if (!d[C_VIP]) path = "no VIP packet counted (dropped, passed or answered before that)";
-        else if (d[C_FB] != 1) DIE("#%d: a VIP packet without fallback_cache: %s", f->n, cs);
-        else if (d[C_CID]) { if (d[C_MISS] || d[C_MATCH] != 1) DIE("#%d: server id route %s", f->n, cs); path = "server id, the LRU entry already the id's real"; }
-        else if (vi >= 0 && (vip[vi].flags[1] & F_LRU_BYPASS)) { if (d[C_MISS] != 1) DIE("#%d: F_LRU_BYPASS, but %s", f->n, cs); path = "hash ring on every packet (F_LRU_BYPASS)"; }
-        else { if (d[C_MISS]) DIE("#%d: no F_LRU_BYPASS, but %s", f->n, cs); path = "LRU hit (prepareLbData gives this VIP no F_LRU_BYPASS)"; }
+        if (!(path = perf_path(f, d, why, sizeof why))) DIE("#%d Katran: %s", f->n, why);
         printf("  R #%-2d Katran %s; per call: %s; flood check %s\n", f->n, path, cs, flood(k));
     }
 

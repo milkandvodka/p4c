@@ -100,15 +100,19 @@ SRC=$(realpath "$2"); ID=${PIPELINE_ID:-93}; CALLS=${CALLS:-1000000}; ORDER=${OR
 case "$ID" in ''|0*|*[!0-9]*|??????????*) echo "PIPELINE_ID must be a number from 1 to 999999999, without leading zeros" >&2; exit 2;; esac
 case "$CALLS" in ''|0*|*[!0-9]*|??????????*) echo "CALLS must be a positive number" >&2; exit 2;; esac
 case "$ORDER" in ''|*[!0-9]*|?????*) echo "ORDER must be a number" >&2; exit 2;; esac
-P=""; MOUNTED=0; OURS=0; DONE=0
+P=""; MOUNTED=0; OURS=0; DONE=0; BPFFS=/sys/fs/bpf
 cleanup() {
-    local rc=$? bad=0
-    if [ $OURS = 1 ] && [ -e "/sys/fs/bpf/pipeline$ID" ]; then
-        nikss-ctl pipeline unload id "$ID" > /dev/null || { echo "CLEANUP: could not unload nikss pipeline $ID"; bad=1; }
+    local rc=$? bad=0 left
+    if [ $OURS = 1 ] && [ -e "$BPFFS/pipeline$ID" ]; then
+        nikss-ctl pipeline unload id "$ID" > /dev/null || { echo "CLEANUP: nikss-ctl could not unload pipeline $ID"; bad=1; }
+        [ ! -e "$BPFFS/pipeline$ID" ] || { echo "CLEANUP: $BPFFS/pipeline$ID is still there"; bad=1; }
     fi
-    if [ $MOUNTED = 1 ]; then
-        if [ -n "$(ls -A /sys/fs/bpf)" ]; then echo "CLEANUP: /sys/fs/bpf, which this run mounted, is not empty; left mounted"; bad=1
-        else umount /sys/fs/bpf || { echo "CLEANUP: could not unmount /sys/fs/bpf"; bad=1; }; fi
+    # MOUNTED is set before the mount, so a signal cannot lose it; unmount only what is then a bpffs, and only empty
+    if [ $MOUNTED = 1 ] && [ "$(stat -f -c %T $BPFFS)" = bpf_fs ]; then
+        if ! left=$(ls -A $BPFFS); then echo "CLEANUP: cannot list $BPFFS"; bad=1
+        elif [ -n "$left" ]; then echo "CLEANUP: $BPFFS, which this run mounted, is not empty; left mounted"; bad=1
+        elif ! umount $BPFFS; then echo "CLEANUP: could not unmount $BPFFS"; bad=1
+        elif [ "$(stat -f -c %T $BPFFS)" = bpf_fs ]; then echo "CLEANUP: $BPFFS is still a bpffs"; bad=1; fi
     fi
     if [ -n "$P" ]; then
         rm -rf -- "$P" || bad=1
@@ -120,7 +124,8 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
-# One run at a time: a lock for these runs, and ../run.sh's lock for the pipeline number.
+# One run at a time: a lock for these runs, and ../run.sh's lock for the pipeline number, /run/katran-bench-<id>.lock
+# (for pipeline 93 the same lock as ../run.sh with PIPELINE_ID=93).
 exec 8> /run/katran-fixtures.lock; flock -n 8 || { echo "another fixtures run is going on" >&2; exit 1; }
 exec 9> "/run/katran-bench-$ID.lock"; flock -n 9 || { echo "another run uses pipeline $ID" >&2; exit 1; }
 P=$(mktemp -d /tmp/katran-fixtures.XXXXXXXXXX)
@@ -132,10 +137,10 @@ echo "copied and checked into $P"
 
 # Load the P4 port with nikss-ctl and configure it from provision.txt: every VIP, and for each VIP whose servers
 # have its address family, one ActionSelector group with those servers (Katran has a ring per VIP).
-FS=$(stat -f -c %T /sys/fs/bpf)
-if [ "$FS" = sysfs ]; then mount bpffs /sys/fs/bpf -t bpf; MOUNTED=1
-elif [ "$FS" != bpf_fs ]; then echo "/sys/fs/bpf holds a $FS file system, not bpffs" >&2; exit 1; fi
-[ ! -e "/sys/fs/bpf/pipeline$ID" ] || { echo "nikss pipeline $ID exists already; set PIPELINE_ID to a free number" >&2; exit 1; }
+FS=$(stat -f -c %T $BPFFS)
+if [ "$FS" = sysfs ]; then MOUNTED=1; mount bpffs $BPFFS -t bpf
+elif [ "$FS" != bpf_fs ]; then echo "$BPFFS holds a $FS file system, not bpffs" >&2; exit 1; fi
+[ ! -e "$BPFFS/pipeline$ID" ] || { echo "nikss pipeline $ID exists already; set PIPELINE_ID to a free number" >&2; exit 1; }
 OURS=1   # from here on the pipeline number is ours, also if loading fails half-way
 nikss-ctl pipeline load id "$ID" "$P/p4.o"
 ref() { python3 -c "import json,sys; print(json.load(sys.stdin)[sys.argv[1]][sys.argv[2]])" "$1" "$2"; }
@@ -163,9 +168,9 @@ while read -r kind num a port proto _; do
     echo "VIP $num ($a $port $proto): group $gid with servers$(for r in $m; do printf ' %s' "${RADDR[$r]}"; done)"
 done < "$P/provision.txt"
 # Packets from BPF_PROG_TEST_RUN arrive on the loopback device (ifindex 1), and the port sends them back.
-bpftool map update pinned "/sys/fs/bpf/pipeline$ID/maps/tx_port" key hex 01 00 00 00 value hex 01 00 00 00 00 00 00 00
+bpftool map update pinned "$BPFFS/pipeline$ID/maps/tx_port" key hex 01 00 00 00 value hex 01 00 00 00 00 00 00 00
 
 # The output check (Katran must give and count every expected packet, or nothing is timed), then the timing.
-"$P/katran_fixtures" check "$P" "/sys/fs/bpf/pipeline$ID"
-"$P/katran_fixtures" time "$P" "/sys/fs/bpf/pipeline$ID" "$CALLS" "$ORDER"
+"$P/katran_fixtures" check "$P" "$BPFFS/pipeline$ID"
+"$P/katran_fixtures" time "$P" "$BPFFS/pipeline$ID" "$CALLS" "$ORDER"
 DONE=1
