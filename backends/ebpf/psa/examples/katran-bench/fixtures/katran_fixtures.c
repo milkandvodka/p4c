@@ -816,7 +816,7 @@ static int timing(struct katran *k, const char *pipe, u32 calls, u32 order) {
         named_delta(&a, &b, d); counted(d, cs, sizeof cs);
         int action = f->ret == XDP_TX ? C_TX : f->ret == XDP_DROP ? C_DROP : C_PASS;
         if (d[C_XDP] != 1 || d[action] != 1 || d[C_TX] + d[C_DROP] + d[C_PASS] != 1) DIE("#%d: XDP counters %s", f->n, cs);
-        if (!d[C_VIP]) path = "not to a VIP";
+        if (!d[C_VIP]) path = "no VIP packet counted (dropped, passed or answered before that)";
         else if (d[C_FB] != 1) DIE("#%d: a VIP packet without fallback_cache: %s", f->n, cs);
         else if (d[C_CID]) { if (d[C_MISS] || d[C_MATCH] != 1) DIE("#%d: server id route %s", f->n, cs); path = "server id, the LRU entry already the id's real"; }
         else if (vi >= 0 && (vip[vi].flags[1] & F_LRU_BYPASS)) { if (d[C_MISS] != 1) DIE("#%d: F_LRU_BYPASS, but %s", f->n, cs); path = "hash ring on every packet (F_LRU_BYPASS)"; }
