@@ -6,22 +6,25 @@
 # Katran's base test fixtures and katran_tester's configuration for them, replayed against Katran's XDP
 # program and the P4 port in ../../katran.p4 with BPF_PROG_TEST_RUN: first the output check, then the timing.
 #
-#   ./run.sh --build-only <katran> <folly> [<out dir>]                          build and check, no root
-#   sudo env PATH="$PATH" [PIPELINE_ID=93] [CALLS=1000000] ./run.sh <katran> <folly> [<out dir>]
+#   ./run.sh --build <katran> <folly> <build dir>                          no root: builds and checks everything
+#   sudo env PATH="$PATH" [PIPELINE_ID=93] [CALLS=1000000] [ORDER=0] ./run.sh --run <build dir>
 #
-# <katran>: a Katran checkout (the numbers in README.md used f6efb2b3456661bb49220855fddce0336362f89b).
-# <folly>: folly at the revision that Katran pins (tool/deps/github_hashes/facebook/folly-rev.txt); only
-# folly/hash and the headers it includes are compiled. Both are read, not changed; the packets and the
-# configuration are made from them into <out dir> (a new temporary directory if not given), which is kept.
-# Needs what ../run.sh needs, and g++ with C++20. The P4 port is loaded as nikss pipeline 93, or PIPELINE_ID.
+# --build makes <build dir> (it must not exist): the two BPF objects, the exporter and its data, the replay
+# program, and SHA256SUMS of them. --run builds nothing: it copies those files into a private directory, checks
+# them against SHA256SUMS, loads the P4 port as nikss pipeline 93 (or PIPELINE_ID), and runs the check and the
+# timing (CALLS per fixture for method A, ORDER to alternate the programs' order). It ends with SESSION_OK only
+# if everything passed and it cleaned up: the pipeline unloaded, bpffs unmounted if it mounted it, its directory gone.
+# <katran>: a Katran checkout (f6efb2b3456661bb49220855fddce0336362f89b for README.md); <folly>: folly at the
+# revision that Katran pins (tool/deps/github_hashes/facebook/folly-rev.txt); both are only read.
+# Needs what ../run.sh needs, and g++ with C++20 and bpftool to build.
 set -euo pipefail
-BUILD_ONLY=0; [ "${1:-}" = --build-only ] && { BUILD_ONLY=1; shift; }
-[ $# -ge 2 ] && [ $# -le 3 ] || { sed -n 9,17p "$0"; exit 2; }
-KATRAN=$(realpath "$1"); FOLLY=$(realpath "$2"); OUT=${3:-$(mktemp -d)}; mkdir -p "$OUT"; OUT=$(realpath "$OUT")
-HERE=$(cd "$(dirname "$0")" && pwd); TESTS=$(realpath "$HERE/../../../../tests"); ID=${PIPELINE_ID:-93}; CALLS=${CALLS:-1000000}
-case "$ID" in ''|0*|*[!0-9]*|??????????*) echo "PIPELINE_ID must be a number from 1 to 999999999, without leading zeros" >&2; exit 2;; esac
-case "$CALLS" in ''|0*|*[!0-9]*|??????????*) echo "CALLS must be a positive number" >&2; exit 2;; esac
-echo "output in $OUT (kept)"
+FILES="katran.o p4.o katran_export katran_fixtures fixtures.txt provision.txt rings.bin p4-xdp2tc.txt"
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+if [ "${1:-}" = --build ] && [ $# = 4 ]; then
+KATRAN=$(realpath "$2"); FOLLY=$(realpath "$3"); mkdir -- "$4"; OUT=$(realpath "$4")
+TESTS=$(realpath "$HERE/../../../../tests")
+echo "building in $OUT"
 echo "kernel $(uname -r), $(grep -m1 "model name" /proc/cpuinfo | cut -d: -f2- | sed "s/^ *//"), $(clang --version | head -1), $(g++ --version | head -1)"
 
 # 0. What the exporter takes from these sources: folly::IPAddress::hash() (export.cpp repeats its statements)
@@ -47,12 +50,25 @@ need "$L" 'vip_iter->second.setVipFlags(flag);'
     -Wno-unused-value -Wno-pointer-sign -Wno-compare-distinct-pointer-types \
     -O2 -g -target bpf -mcpu=v1 -c katran/lib/bpf/balancer.bpf.c -o "$OUT/katran.o")
 
-# 2. The P4 port, as ../run.sh builds it in cpumap mode.
+# 2. The P4 port, as ../run.sh builds it in cpumap mode, and what katran_fixtures.c relies on in its XDP code:
+#    a packet marked to drop returns XDP_ABORTED; a packet for the kernel gets EtherType 0x0800 and its own in
+#    xdp2tc_shared_map, which the TC program puts back; where that EtherType is, from the object's BTF.
 (cd "$TESTS" && make -s -f ../runtime/kernel.mk BPFOBJ="$OUT/p4.o" P4FILE="$HERE/../../katran.p4" ARGS="" \
     P4C=p4c-ebpf P4ARGS="--Wdisable=unused --max-ternary-masks 3 --xdp2tc=cpumap --xdp" psa)
+C="$OUT/p4.c"
+grep -A1 -F 'if (ostd->drop) {' "$C" | grep -qF 'return XDP_ABORTED;' || { echo "$C: no XDP_ABORTED for a dropped packet" >&2; exit 1; }
+need "$C" 'xdp2tc_md.pkt_ether_type = eth->h_proto;'
+need "$C" 'eth->h_proto = bpf_htons(0x0800);'
+need "$C" 'BPF_MAP_UPDATE_ELEM(xdp2tc_shared_map, &ebpf_zero, &xdp2tc_md, BPF_ANY);'
+need "$C" '*ether_type = md->pkt_ether_type;'
+bpftool btf dump file "$OUT/p4.o" format raw | awk '
+    /^\[[0-9]+\] STRUCT / { s = ($3 == "'"'"'xdp2tc_metadata'"'"'") } s && /^\[[0-9]+\] STRUCT / { split($4, z, "="); size = z[2] }
+    s && $1 == "'"'"'pkt_ether_type'"'"'" { split($3, b, "="); off = b[2] }
+    END { if (!size || off == "" || off % 8) exit 1; printf "xdp2tc_metadata %d %d\n", size, off / 8 }' > "$OUT/p4-xdp2tc.txt" ||
+    { echo "cannot find struct xdp2tc_metadata in the BTF of p4.o" >&2; exit 1; }
 
 # 3. The exporter, from Katran's and folly's sources as they are, with stubs/ for what they include of
-#    folly, glog and googletest; folly configured as its CMake build configures it on x86-64 Linux.
+#    folly, fmt, glog and googletest; folly configured as its CMake build configures it on x86-64 Linux.
 K="$KATRAN/katran/lib"
 g++ -std=c++20 -O2 -Wall -Wno-sign-compare -I"$HERE/stubs" -I"$KATRAN" -I"$FOLLY" \
     -DFOLLY_NO_CONFIG -DFOLLY_HAVE_INT128_T=1 -DFOLLY_HAVE_UNALIGNED_ACCESS=1 -DFOLLY_HAVE_WEAK_SYMBOLS=1 \
@@ -69,36 +85,65 @@ gcc -O2 -Wall -Wno-stringop-overread -Wno-missing-field-initializers -I"$(dirnam
     "$HERE/katran_fixtures.c" "$A" -lelf -lz -o "$OUT/katran_fixtures"
 echo "built katran.o, p4.o, katran_export and katran_fixtures"
 
-# 5. Katran's and folly's unit tests of the hashes, the export, and the checks that need no root.
+# 5. Katran's and folly's unit tests of the hashes, the export, the checks that need no root, the checksums.
 "$OUT/katran_export" selftest
 "$OUT/katran_export" export "$OUT"
-(cd "$OUT" && sha256sum fixtures.txt provision.txt rings.bin)
-"$OUT/katran_fixtures" dry "$OUT/katran.o" "$OUT"
-[ $BUILD_ONLY = 1 ] && exit 0
+"$OUT/katran_fixtures" dry "$OUT"
+(cd "$OUT" && sha256sum $FILES > SHA256SUMS && cat SHA256SUMS)
+echo BUILD_OK
+exit 0
+fi
 
-# 6. Load the P4 port with nikss-ctl and configure it from provision.txt: every VIP, and for each VIP whose
-#    servers have its address family, one ActionSelector group with those servers (Katran has a ring per VIP).
-exec 9> "/run/katran-bench-$ID.lock"; flock -n 9 || { echo "another run uses pipeline $ID" >&2; exit 1; }
-MOUNTED=0; LOADED=0
-FS=$(stat -f -c %T /sys/fs/bpf)
-if [ "$FS" = sysfs ]; then mount bpffs /sys/fs/bpf -t bpf; MOUNTED=1
-elif [ "$FS" != bpf_fs ]; then echo "/sys/fs/bpf holds a $FS file system, not bpffs" >&2; exit 1; fi
+[ "${1:-}" = --run ] && [ $# = 2 ] || { sed -n 9,21p "$0"; exit 2; }
+[ "$(id -u)" = 0 ] || { echo "--run needs root" >&2; exit 1; }
+SRC=$(realpath "$2"); ID=${PIPELINE_ID:-93}; CALLS=${CALLS:-1000000}; ORDER=${ORDER:-0}
+case "$ID" in ''|0*|*[!0-9]*|??????????*) echo "PIPELINE_ID must be a number from 1 to 999999999, without leading zeros" >&2; exit 2;; esac
+case "$CALLS" in ''|0*|*[!0-9]*|??????????*) echo "CALLS must be a positive number" >&2; exit 2;; esac
+case "$ORDER" in ''|*[!0-9]*|?????*) echo "ORDER must be a number" >&2; exit 2;; esac
+P=""; MOUNTED=0; OURS=0; DONE=0
 cleanup() {
-    local rc=$?
-    if [ $LOADED = 1 ] && ! nikss-ctl pipeline unload id "$ID" > /dev/null; then echo "could not unload nikss pipeline $ID" >&2; rc=1
-    elif [ $MOUNTED = 1 ] && ! umount /sys/fs/bpf; then echo "could not unmount /sys/fs/bpf" >&2; rc=1; fi
+    local rc=$? bad=0
+    if [ $OURS = 1 ] && [ -e "/sys/fs/bpf/pipeline$ID" ]; then
+        nikss-ctl pipeline unload id "$ID" > /dev/null || { echo "CLEANUP: could not unload nikss pipeline $ID"; bad=1; }
+    fi
+    if [ $MOUNTED = 1 ]; then
+        if [ -n "$(ls -A /sys/fs/bpf)" ]; then echo "CLEANUP: /sys/fs/bpf, which this run mounted, is not empty; left mounted"; bad=1
+        else umount /sys/fs/bpf || { echo "CLEANUP: could not unmount /sys/fs/bpf"; bad=1; }; fi
+    fi
+    if [ -n "$P" ]; then
+        rm -rf -- "$P" || bad=1
+        [ ! -e "$P" ] || { echo "CLEANUP: could not remove $P"; bad=1; }
+    fi
+    if [ $bad = 1 ]; then echo CLEANUP_FAILED; rc=1; else echo CLEANUP_OK; fi
+    [ $rc = 0 ] && [ $DONE = 1 ] && echo SESSION_OK
     exit $rc
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM
+# One run at a time: a lock for these runs, and ../run.sh's lock for the pipeline number.
+exec 8> /run/katran-fixtures.lock; flock -n 8 || { echo "another fixtures run is going on" >&2; exit 1; }
+exec 9> "/run/katran-bench-$ID.lock"; flock -n 9 || { echo "another run uses pipeline $ID" >&2; exit 1; }
+P=$(mktemp -d /tmp/katran-fixtures.XXXXXXXXXX)
+echo "kernel $(uname -r), $(grep -m1 "model name" /proc/cpuinfo | cut -d: -f2- | sed "s/^ *//")"
+[ "$(cd "$SRC" && awk '{print $2}' SHA256SUMS | tr '\n' ' ')" = "$FILES " ] || { echo "$SRC/SHA256SUMS does not list $FILES" >&2; exit 1; }
+for f in $FILES SHA256SUMS; do cp -- "$SRC/$f" "$P/$f"; done
+(cd "$P" && sha256sum --strict -c --quiet SHA256SUMS && sha256sum $FILES) || { echo "the files differ from SHA256SUMS" >&2; exit 1; }
+echo "copied and checked into $P"
+
+# Load the P4 port with nikss-ctl and configure it from provision.txt: every VIP, and for each VIP whose servers
+# have its address family, one ActionSelector group with those servers (Katran has a ring per VIP).
+FS=$(stat -f -c %T /sys/fs/bpf)
+if [ "$FS" = sysfs ]; then mount bpffs /sys/fs/bpf -t bpf; MOUNTED=1
+elif [ "$FS" != bpf_fs ]; then echo "/sys/fs/bpf holds a $FS file system, not bpffs" >&2; exit 1; fi
 [ ! -e "/sys/fs/bpf/pipeline$ID" ] || { echo "nikss pipeline $ID exists already; set PIPELINE_ID to a free number" >&2; exit 1; }
-LOADED=1   # from here on the pipeline is ours, also if loading fails half-way
-nikss-ctl pipeline load id "$ID" "$OUT/p4.o"
+OURS=1   # from here on the pipeline number is ours, also if loading fails half-way
+nikss-ctl pipeline load id "$ID" "$P/p4.o"
 ref() { python3 -c "import json,sys; print(json.load(sys.stdin)[sys.argv[1]][sys.argv[2]])" "$1" "$2"; }
 fam() { case $1 in *:*) echo v6;; *) echo v4;; esac; }
 declare -A RADDR MEMBERS
 while read -r kind a b _; do
     case $kind in real) RADDR[$a]=$b;; member) MEMBERS[$a]="${MEMBERS[$a]:-} $b";; esac
-done < "$OUT/provision.txt"
+done < "$P/provision.txt"
 T=ingress_table_forward_encap_
 while read -r kind num a port proto _; do
     [ "$kind" = vip ] || continue
@@ -116,11 +161,11 @@ while read -r kind num a port proto _; do
     done
     nikss-ctl table add pipe "$ID" "${T}table_fwd_encap_$f" ref key "$num" data group "$gid"
     echo "VIP $num ($a $port $proto): group $gid with servers$(for r in $m; do printf ' %s' "${RADDR[$r]}"; done)"
-done < "$OUT/provision.txt"
+done < "$P/provision.txt"
 # Packets from BPF_PROG_TEST_RUN arrive on the loopback device (ifindex 1), and the port sends them back.
 bpftool map update pinned "/sys/fs/bpf/pipeline$ID/maps/tx_port" key hex 01 00 00 00 value hex 01 00 00 00 00 00 00 00
 
-# 7. The output check (Katran must give every expected packet, or nothing is timed), then the timing.
-P4="/sys/fs/bpf/pipeline$ID/xdp_ingress_xdp-ingress"
-"$OUT/katran_fixtures" check "$OUT/katran.o" "$OUT" "$P4"
-"$OUT/katran_fixtures" time "$OUT/katran.o" "$OUT" "$P4" "$CALLS"
+# The output check (Katran must give and count every expected packet, or nothing is timed), then the timing.
+"$P/katran_fixtures" check "$P" "/sys/fs/bpf/pipeline$ID"
+"$P/katran_fixtures" time "$P" "/sys/fs/bpf/pipeline$ID" "$CALLS" "$ORDER"
+DONE=1

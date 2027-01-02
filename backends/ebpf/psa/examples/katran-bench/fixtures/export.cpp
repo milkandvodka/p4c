@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2027 Subham Shah
+// SPDX-FileCopyrightText: Meta Platforms, Inc. and affiliates (the statements of folly's IPAddressV4::hash() and IPAddressV6::hash())
 //
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -12,6 +13,7 @@
 #include <arpa/inet.h>
 
 #include <algorithm>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -56,8 +58,8 @@ std::string canonical(const std::string &s) {
 }
 
 // The statements of folly's IPAddressV4::hash() (folly/IPAddressV4.h) and IPAddressV6::hash()
-// (folly/IPAddressV6.cpp), with addr_ the in_addr or in6_addr of the address. run.sh checks that the folly
-// source it compiles still has these statements.
+// (folly/IPAddressV6.cpp; folly is Copyright (c) Meta Platforms, Inc. and affiliates, Apache-2.0), with addr_ the
+// in_addr or in6_addr of the address. run.sh checks that the folly source it compiles still has these statements.
 size_t v4Hash(const in_addr &addr_) {
     static const uint32_t seed = AF_INET;
     uint32_t hashed = folly::hash::fnv32_buf(&addr_, 4);
@@ -235,15 +237,30 @@ int retval(const std::string &name) {
     return it->second;
 }
 
-FILE *create(const std::string &path) {
-    FILE *f = fopen(path.c_str(), "w");
-    if (!f) die("cannot write " + path);
-    return f;
+// Output files: every write is checked, and the file is flushed and closed without an error, or the export stops.
+struct Out {
+    FILE *f;
+    std::string path;
+};
+Out create(const std::string &path) {
+    FILE *f = fopen(path.c_str(), "wx");   // a new file only
+    if (!f) die("cannot create " + path);
+    return {f, path};
+}
+__attribute__((format(printf, 2, 3))) void put(Out &o, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vfprintf(o.f, fmt, ap);
+    va_end(ap);
+    if (r < 0) die("cannot write " + o.path);
+}
+void finish(Out &o) {
+    if (fflush(o.f) || ferror(o.f) || fclose(o.f)) die("cannot write " + o.path);
 }
 
 void writeFixtures(const std::string &dir) {
-    FILE *f = create(dir + "/fixtures.txt");
-    fprintf(f, "# number, expected XDP action, input packet, expected output packet, description\n");
+    Out f = create(dir + "/fixtures.txt");
+    put(f, "# number, expected XDP action, input packet, expected output packet, description\n");
     int n = 0;
     for (const auto &t : katran::testing::testFixtures) {
         n++;
@@ -251,11 +268,12 @@ void writeFixtures(const std::string &dir) {
             !t.expectedOutputPacket.empty())
             die("fixture " + std::to_string(n) + " is not made with PacketBuilder only");
         if (t.description.find('\n') != std::string::npos) die("newline in a description");
-        fprintf(f, "%d %d %s %s %s\n", n, retval(t.expectedReturnValue),
+        put(f, "%d %d %s %s %s\n", n, retval(t.expectedReturnValue),
                 hex(t.inputPacketBuilder->buildAsBytes()).c_str(),
                 hex(t.expectedOutputPacketBuilder->buildAsBytes()).c_str(), t.description.c_str());
     }
-    fclose(f);
+    finish(f);
+    if (n != 38) die("KatranBaseTestFixtures.h has " + std::to_string(n) + " fixtures, not the 38 of f6efb2b3");
     printf("fixtures: %d from KatranBaseTestFixtures.h\n", n);
 }
 
@@ -292,8 +310,8 @@ void checkRings(katran::KatranLb &lb) {
         std::sort(e.begin(), e.end(), [](auto &a, auto &b) { return a.hash < b.hash; });
         bool v1 = oneShot(katran::MaglevHash(), e) == ring, v2 = oneShot(katran::MaglevHashV2(), e) == ring;
         if (!v1) die("VIP " + std::to_string(num) + ": ring differs from MaglevHash in one go");
-        printf("  VIP %2u  %zu reals, each on %u to %u of %u positions; same as MaglevHash in one go: yes, "
-               "as MaglevHashV2: %s\n", num, mem.size(), lo, hi, katran::kLbDefaultChRingSize, v2 ? "yes" : "no");
+        printf("  VIP %2u  %zu reals, each on %u to %u of %u positions; what MaglevHash makes in one go from the same "
+               "endpoint hashes: yes, MaglevHashV2: %s\n", num, mem.size(), lo, hi, katran::kLbDefaultChRingSize, v2 ? "yes" : "no");
     }
 }
 
@@ -313,51 +331,58 @@ void writeProvision(const std::string &dir) {
     katran::testing::prepareLbData(perf, true);
     if (!sameExceptFlags(lb, perf)) die("prepareLbData with and without skipLru differ in more than flags");
 
-    FILE *f = create(dir + "/provision.txt");
-    fprintf(f, "# made by prepareLbData() of Katran's KatranTestProvision.cpp\n");
+    // The configuration that the base fixtures need (KatranTestProvision.cpp:108-210): a different Katran stops here.
+    if (lb.vips.size() != 11 || lb.realAddress.size() != 6 || lb.quicIds.size() != 12 || lb.downReals.size() != 1 ||
+        lb.downReals.begin()->second.size() != 1)
+        die("prepareLbData() made " + std::to_string(lb.vips.size()) + " VIPs, " + std::to_string(lb.realAddress.size()) +
+            " reals, " + std::to_string(lb.quicIds.size()) + " server ids; the base fixtures need 11, 6, 12 and one down real");
+    for (const auto &m : lb.members)
+        if (m.second.size() != 0 && m.second.size() != 3) die("VIP " + std::to_string(m.first) + " has neither 0 nor 3 reals");
+    Out f = create(dir + "/provision.txt");
+    put(f, "# made by prepareLbData() of Katran's KatranTestProvision.cpp\n");
     const auto &mac = katran::testing::kDefaultMac;
-    fprintf(f, "mac %02x:%02x:%02x:%02x:%02x:%02x\n", mac.at(0), mac.at(1), mac.at(2), mac.at(3), mac.at(4), mac.at(5));
+    put(f, "mac %02x:%02x:%02x:%02x:%02x:%02x\n", mac.at(0), mac.at(1), mac.at(2), mac.at(3), mac.at(4), mac.at(5));
     printf("reals (folly::IPAddress::hash()):\n");
     for (const auto &r : lb.realAddress) {
         bool v6 = parse(r.second).family == AF_INET6;
-        fprintf(f, "real %u %s %d\n", r.first, r.second.c_str(), v6 ? 1 : 0);  // flags: F_IPV6
+        put(f, "real %u %s %d\n", r.first, r.second.c_str(), v6 ? 1 : 0);  // flags: F_IPV6
         printf("  %u  %-9s %016llx\n", r.first, r.second.c_str(), (unsigned long long)katran::ipAddressHash(r.second));
     }
-    fprintf(f, "# vip <number> <address> <port> <protocol> <flags, fixture run> <flags, perf run>\n");
+    put(f, "# vip <number> <address> <port> <protocol> <flags, fixture run> <flags, perf run>\n");
     printf("VIPs (flags in the fixture run / perf run):\n");
     for (size_t i = 0; i < lb.vips.size(); i++) {
         const auto &v = lb.vips[i];
         uint32_t num = v.vip.getVipNum();
         if (num != i) die("VIP numbers are not 0, 1, 2, ...");
-        fprintf(f, "vip %u %s %u %u %u %u\n", num, v.key.address.c_str(), v.key.port, v.key.proto, v.vip.getVipFlags(),
+        put(f, "vip %u %s %u %u %u %u\n", num, v.key.address.c_str(), v.key.port, v.key.proto, v.vip.getVipFlags(),
                 perf.vips[i].vip.getVipFlags());
         printf("  %2u  %-11s %3u %2u  flags %3u / %3u  reals", num, v.key.address.c_str(), v.key.port, v.key.proto,
                v.vip.getVipFlags(), perf.vips[i].vip.getVipFlags());
         for (uint32_t m : lb.members.at(num)) {
-            fprintf(f, "member %u %u\n", num, m);
+            put(f, "member %u %u\n", num, m);
             printf(" %u", m);
         }
         printf("\n");
     }
-    for (const auto &q : lb.quicIds) fprintf(f, "quic %u %u\n", q.first, q.second);
+    for (const auto &q : lb.quicIds) put(f, "quic %u %u\n", q.first, q.second);
     for (const auto &d : lb.downReals)
-        for (uint32_t r : d.second) fprintf(f, "down %u %u\n", d.first, r);
+        for (uint32_t r : d.second) put(f, "down %u %u\n", d.first, r);
     // What KatranTestUtil.cpp's counter check expects per real (KatranTestProvision.cpp:37-45), for the report.
     katran::testing::KatranTestParam param;
     auto stats = param.expectedRealStats();
     for (size_t i = 0; i < katran::testing::kReals.size() && i < stats.size(); i++)
-        fprintf(f, "upstream-real-stats %s %llu %llu\n", katran::testing::kReals[i].c_str(),
+        put(f, "upstream-real-stats %s %llu %llu\n", katran::testing::kReals[i].c_str(),
                 (unsigned long long)stats[i].v1, (unsigned long long)stats[i].v2);
-    fclose(f);
+    finish(f);
     printf("server ids: %zu, down reals: %zu VIP(s)\n", lb.quicIds.size(), lb.downReals.size());
 
     printf("rings:\n");
     checkRings(lb);
-    FILE *r = create(dir + "/rings.bin");  // VIP 0, 1, 2, ...: 65537 native u32 each
+    Out r = create(dir + "/rings.bin");  // VIP 0, 1, 2, ...: 65537 native u32 each
     for (size_t i = 0; i < lb.vips.size(); i++)
-        if (fwrite(lb.rings.at(i).data(), 4, katran::kLbDefaultChRingSize, r) != katran::kLbDefaultChRingSize)
+        if (fwrite(lb.rings.at(i).data(), 4, katran::kLbDefaultChRingSize, r.f) != katran::kLbDefaultChRingSize)
             die("cannot write rings.bin");
-    if (fclose(r)) die("cannot write rings.bin");
+    finish(r);
 }
 }  // namespace
 
