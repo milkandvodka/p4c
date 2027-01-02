@@ -433,6 +433,7 @@ bool UBPFStateTranslationVisitor::preorder(const IR::AssignmentStatement *stat) 
 void UBPFParserState::emit(EBPF::CodeBuilder *builder) {
     UBPFStateTranslationVisitor visitor(this);
     visitor.setBuilder(builder);
+    visitor.copySubstitutions(parser->visitor);
     state->apply(visitor);
 }
 
@@ -476,6 +477,10 @@ bool UBPFParser::build() {
     auto md = typeMap->getType(metadata);
     if (md == nullptr) return false;
     metadataType = UBPFTypeFactory::instance->create(md);
+
+    // Name the C instances of the headers and the metadata so that no P4 name collides with them.
+    headers = visitor->bindToLocal(headers, "headers"_cs);
+    metadata = visitor->bindToLocal(metadata, "metadata"_cs);
     return true;
 }
 

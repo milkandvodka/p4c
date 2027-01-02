@@ -14,9 +14,9 @@ struct Headers_t {
 struct metadata {
 }
 
-parser prs(packet_in p, out Headers_t headers, inout metadata meta, inout standard_metadata std_meta) {
+parser prs(packet_in p, out Headers_t value, inout metadata meta, inout standard_metadata std_meta) {
     state start {
-        p.extract<hdr_t>(headers.h);
+        p.extract<hdr_t>(value.h);
         transition accept;
     }
 }
@@ -26,6 +26,11 @@ control pipe(inout Headers_t headers, inout metadata meta, inout standard_metada
     @name("pipe.tmp_0") bit<16> tmp_0;
     @name("pipe.sub") action sub(@name("x") bit<32> x, @name("y") bit<32> y) {
         headers.h.a = x - y;
+        tmp = csum_replace2(new = 16w2, old = (bit<16>)y, csum = 16w0x1234);
+        headers.h.b = (bit<32>)tmp;
+        if (headers.h.b == headers.h.c) {
+            exit;
+        }
     }
     @name("pipe.tbl") table tbl_0 {
         actions = {
@@ -34,11 +39,10 @@ control pipe(inout Headers_t headers, inout metadata meta, inout standard_metada
         default_action = sub(y = 32w1, x = 32w8);
     }
     apply {
-        tbl_0.apply();
-        tmp = csum_replace2(new = 16w2, old = 16w1, csum = 16w0x1234);
-        headers.h.b = (bit<32>)tmp;
         tmp_0 = csum_replace2(16w0x1234, 16w1, 16w2);
         headers.h.c = (bit<32>)tmp_0;
+        tbl_0.apply();
+        mark_to_drop();
     }
 }
 

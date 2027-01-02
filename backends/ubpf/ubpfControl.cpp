@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ubpfControl.h"
 
+#include "backends/ubpf/ubpfParser.h"
 #include "backends/ubpf/ubpfType.h"
 #include "frontends/p4/enumInstance.h"
 #include "frontends/p4/methodInstance.h"
@@ -636,6 +637,7 @@ bool UBPFControl::build() {
 
     codeGen = new UBPFControlBodyTranslator(this);
     codeGen->substitute(headers, parserHeaders);
+    codeGen->substitute(pl->parameters.at(1), program->parser->metadata);
 
     scanConstants();
     return ::P4::errorCount() == 0;
