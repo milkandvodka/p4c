@@ -156,7 +156,7 @@ p4c_add_tests("ebpf-bcc" ${EBPF_DRIVER_BCC} "${EBPF_TEST_SUITES}" "${XFAIL_TESTS
 p4c_add_tests("ebpf-errors" ${EBPF_DRIVER_TEST} ${EBPF_ERRORS_SUITES} "${XFAIL_TESTS_TEST}")
 # Target and package combinations that the compiler must reject.
 set(input "testdata/ebpf/errors/filter_with_xdp_flag.p4")
-p4c_add_test_with_args("ebpf-errors" "${EBPF_DRIVER_TEST}" FALSE "${input}" "${input}"
+p4c_add_test_with_args("ebpf-errors" "${EBPF_DRIVER_KERNEL}" FALSE "${input}" "${input}"
   "--xdp --arch=filter" "")
 set(input "testdata/ebpf/errors/xdp_with_test_target.p4")
 p4c_add_test_with_args("ebpf-errors" "${EBPF_DRIVER_TEST}" FALSE "${input}" "${input}" "" "")

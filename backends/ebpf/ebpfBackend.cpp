@@ -65,8 +65,7 @@ void run_ebpf_backend(const EbpfOptions &options, const IR::ToplevelBlock *tople
     // In the filter architecture the main package decides between TC and XDP.
     if (filterArch && options.generateToXDP && !mainIsXdp) {
         ::P4::error(ErrorType::ERR_INVALID,
-                    "%1%: --xdp is only supported with --arch psa. "
-                    "For an XDP program, use the xdp package from xdp_model.p4",
+                    "%1%: --xdp requires --arch psa or the xdp package from xdp_model.p4",
                     main->node);
         return;
     }
