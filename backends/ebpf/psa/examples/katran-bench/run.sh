@@ -62,7 +62,7 @@ nikss-ctl pipeline load id $ID "$OUT/p4.o"
 ref() { python3 -c "import json,sys; print(json.load(sys.stdin)[sys.argv[1]][sys.argv[2]])" "$1" "$2"; }
 T=ingress_table_forward_encap_
 for x in "v4 10.200.1.1" "v6 fc00:1::1"; do set -- $x
-    nikss-ctl table add pipe $ID ingress_table_vip_vip_$1 action id 1 key $2 "443^0xffff" 6 data 1 priority 2
+    nikss-ctl table add pipe $ID ingress_table_vip_vip_$1 action id 1 key $2 443 6 data 1
 done
 for x in "v4 as1 172.16.7.7 10.0.0.1 10.0.0.2" "v6 as2 fc00:2::7 fc00::1 fc00::2"; do set -- $x
     gid=$(nikss-ctl action-selector create-group pipe $ID $T$2 | ref $T$2 added_group_ref)
